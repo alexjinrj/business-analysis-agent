@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Alex · Business Coordinator</title>
+    <link rel="stylesheet" href="/styles.css?v=alex-bi-20261206" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="app-sidebar" aria-label="Business module navigation">
+        <div class="sidebar-brand">
+          <div class="brand-mark" aria-hidden="true">A</div>
+          <div><strong>Alex</strong><small>Business Coordinator</small></div>
+        </div>
+
+        <p class="nav-label">WORKSPACE</p>
+        <nav class="function-nav">
+          <button type="button" data-page-target="overview" aria-label="Data and BI" title="Data & BI" class="active" aria-current="page">
+            <span class="nav-icon">01</span><span><b>Data &amp; BI</b><small>Key metrics, trends &amp; data</small></span>
+          </button>
+          <button type="button" data-page-target="operations" aria-label="Operating Model" title="Operating Model">
+            <span class="nav-icon">02</span><span><b>Operating Model</b><small>Process flow &amp; what-if</small></span>
+          </button>
+          <button type="button" data-page-target="assistant" aria-label="AI Insights" title="AI Insights">
+            <span class="nav-icon">03</span><span><b>AI Insights</b><small>Streaming analysis &amp; evidence</small></span>
+          </button>
+        </nav>
+
+        <button id="sidebar-ai-status" class="sidebar-footer ai-link-status" type="button" data-health="checking" title="Click to test the AI connection">
+          <span class="runtime-dot" aria-hidden="true"></span>
+          <span><b id="sidebar-ai-label">AI · checking…</b><small id="sidebar-ai-detail">Model connection</small></span>
+        </button>
+      </aside>
+
+      <div class="app-main">
+        <header class="app-header">
+          <div class="header-main">
+            <div class="page-copy">
+              <p id="page-eyebrow" class="eyebrow">POWER BI DATA WORKSPACE</p>
+              <h1 id="page-title">Data &amp; BI Overview</h1>
+              <p id="page-description" class="subtitle">Manage uploaded business tables, custom CSV datasets, and visual KPIs.</p>
+            </div>
+            <div class="header-actions">
+              <span class="runtime-pill">DataSnapshot View</span>
+            </div>
+          </div>
+          <details class="snapshot-details">
+            <summary>DataSnapshot lineage &amp; provenance</summary>
+            <div id="snapshot-summary" class="snapshot-summary" aria-live="polite"></div>
+          </details>
+          <div id="status-message" class="status-message" role="status" aria-live="polite"></div>
+        </header>
+
+        <main class="workspace">
+          <section class="page-view active" data-page="overview">
+            <div class="bi-toolbar" aria-label="Workspace view controls">
+              <div class="bi-toolbar-left">
+                <span id="bi-dataset-pill" class="bi-dataset-pill">Loading dataset…</span>
+                <span id="bi-total-rows-pill" class="bi-rows-pill">0 rows</span>
+                <div class="dataset-switcher">
+                  <select id="dataset-reset-select" aria-label="Built-in dataset">
+                    <option value="synthetic_sme">synthetic_sme (12 orders)</option>
+                    <option value="northwind_mini">northwind_mini (9 orders)</option>
+                    <option value="adventureworks_demo">adventureworks_demo (500 orders)</option>
+                  </select>
+                  <button id="dataset-reset-btn" class="secondary-button-dark" type="button">Load demo</button>
+                  <button id="open-import-dataset-btn" class="secondary-button-dark" type="button">Import dataset (8 CSV)</button>
+                </div>
+              </div>
+            </div>
+
+            <section id="bi-charts-section" class="panel hero-panel bi-performance">
+              <div class="panel-heading">
+                <div><p class="module-kicker">KEY METRICS</p><h2>Business performance</h2></div>
+                <span id="bi-period-badge" class="badge">Actual snapshot</span>
+              </div>
+              <div id="overview-kpis" class="bi-kpi-grid loading-block" aria-live="polite">Loading key metrics…</div>
+              <div class="bi-trend-grid" aria-label="Business trend charts">
+                <section class="overview-chart-card bi-chart-card bi-chart-wide">
+                  <div class="chart-heading"><h3>Sales &amp; gross profit</h3><span id="trend-sales-unit">SGD</span></div>
+                  <div id="trend-sales-legend" class="bi-legend"></div>
+                  <div id="trend-sales" class="bi-chart" role="img" aria-label="Sales and gross profit over time"></div>
+                </section>
+                <section class="overview-chart-card bi-chart-card">
+                  <div class="chart-heading"><h3>Orders placed, by current status</h3><span id="trend-orders-unit">Orders</span></div>
+                  <div id="trend-orders-legend" class="bi-legend"></div>
+                  <div id="trend-orders" class="bi-chart" role="img" aria-label="Orders placed per period by status"></div>
+                </section>
+                <section class="overview-chart-card bi-chart-card">
+                  <div class="chart-heading"><h3>Top SKUs by sales</h3><span>SGD · gross margin</span></div>
+                  <div id="top-skus" class="bi-sku-bars"></div>
+                </section>
+              </div>
+            </section>
+
+            <section id="data-explorer-panel" class="panel data-explorer-panel" aria-labelledby="data-explorer-heading">
+              <div class="panel-heading">
+                <div>
+                  <p class="module-kicker">DATA PREVIEW</p>
+                  <h2 id="data-explorer-heading">Imported tables</h2>
+                </div>
+                <div class="explorer-head-actions">
+                  <button id="toggle-upload-guide" class="secondary-button-dark" type="button">Import guide (8 files)</button>
+                  <button id="export-table-csv" class="secondary-button-dark" type="button">Export CSV</button>
+                </div>
+              </div>
+              <p class="section-lead">Data changes only by importing a complete dataset (all 8 CSV files, validated together). To explore changes, switch to What-if mode in Operating Model.</p>
+
+              <section id="upload-guide-panel" class="upload-guide-panel" hidden></section>
+
+              <div id="data-table-cards" class="data-table-cards" role="tablist" aria-label="Business data tables"></div>
+
+              <div class="explorer-active-header">
+                <div>
+                  <h3 id="data-table-title">Select a table</h3>
+                  <p id="data-table-subtitle" class="muted">Loading table metadata…</p>
+                </div>
+                <div class="explorer-table-controls">
+                  <div id="data-table-origins" class="origin-pills"></div>
+                  <div class="table-crud-actions">
+                    <button id="download-table-template-btn" class="secondary-button-dark" type="button">CSV template</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="explorer-grid-toolbar">
+                <div class="explorer-filters">
+                  <label class="explorer-search-label">
+                    <span>Search</span>
+                    <input id="data-table-search" type="search" placeholder="Filter by ID, SKU, name, status…" />
+                  </label>
+                  <label>
+                    <span>Filter</span>
+                    <select id="data-table-filter">
+                      <option value="">All values</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>Rows</span>
+                    <select id="data-table-page-size">
+                      <option value="15" selected>15</option>
+                      <option value="50">50</option>
+                      <option value="200">200</option>
+                      <option value="all">All</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="explorer-pagination">
+                  <span id="data-table-meta" class="mono muted">0 rows</span>
+                  <button id="data-table-prev" type="button" disabled>Prev</button>
+                  <button id="data-table-next" type="button" disabled>Next</button>
+                </div>
+              </div>
+
+              <div id="data-table-grid" class="explorer-grid-wrap"></div>
+            </section>
+          </section>
+
+          <section class="page-view" data-page="operations" hidden>
+            <section class="panel ops-workspace-panel" id="processes-panel">
+              <div id="ops-toolbar" class="ops-toolbar">
+                <div class="ops-toolbar-left">
+                  <div class="mode-switch" role="tablist" aria-label="Operations view mode">
+                    <button id="ops-mode-actual" type="button" data-ops-mode="actual" class="mode-btn active" role="tab" aria-selected="true">Actual</button>
+                    <button id="ops-mode-whatif" type="button" data-ops-mode="whatif" class="mode-btn" role="tab" aria-selected="false">What-if</button>
+                  </div>
+                  <div class="ops-object-search-wrap">
+                    <input id="ops-object-search" type="search" list="ops-object-datalist" placeholder="Locate order (e.g. SO-001, PO-002)…" aria-label="Locate sales or purchase order" />
+                    <datalist id="ops-object-datalist"></datalist>
+                    <button id="ops-object-clear" type="button" class="ops-search-clear" hidden aria-label="Clear located order">×</button>
+                  </div>
+                </div>
+                <div class="ops-toolbar-right">
+                  <span id="ops-snapshot-meta" class="ops-snapshot-meta">Loading snapshot…</span>
+                </div>
+              </div>
+
+              <div id="whatif-bar" class="whatif-bar" hidden>
+                <div class="whatif-bar-head">
+                  <div class="whatif-bar-title">
+                    <span id="whatif-safety-badge" class="whatif-safety-badge">Simulated What-if · Actual State unchanged</span>
+                    <div class="whatif-quick-presets" aria-label="Quick scenario adjustments">
+                      <button id="whatif-preset-warehouse" type="button" class="whatif-preset-btn">+1 Warehouse</button>
+                      <button id="whatif-preset-supplier" type="button" class="whatif-preset-btn">Expedite PO -3d</button>
+                      <button id="whatif-reset-btn" type="button" class="whatif-reset-btn">Reset</button>
+                    </div>
+                  </div>
+                  <div class="whatif-run-controls">
+                    <div id="whatif-view-toggle" class="sim-view-toggle" role="tablist" aria-label="Canvas data perspective" hidden>
+                      <button id="sim-view-alt" type="button" data-sim-view="alternative" class="sim-view-btn active" role="tab" aria-selected="true">Simulated</button>
+                      <button id="sim-view-base" type="button" data-sim-view="baseline" class="sim-view-btn" role="tab" aria-selected="false">Baseline</button>
+                    </div>
+                    <label class="whatif-horizon-label">
+                      <span>Horizon</span>
+                      <select id="whatif-horizon" aria-label="Simulation horizon days">
+                        <option value="7">7 days</option>
+                        <option value="14" selected>14 days</option>
+                        <option value="30">30 days</option>
+                      </select>
+                    </label>
+                    <button id="whatif-run-btn" type="button" class="whatif-run-btn">Simulate</button>
+                  </div>
+                </div>
+                <div id="whatif-change-chips" class="whatif-change-chips" aria-live="polite"></div>
+              </div>
+
+              <div id="whatif-kpi-strip" class="whatif-kpi-strip" hidden></div>
+              <div id="whatif-zero-impact" class="whatif-zero-impact" hidden></div>
+
+              <div class="ops-workspace-body">
+                <div id="ops-flow-canvas" class="ops-flow-canvas" aria-label="Interactive enterprise process flow canvas">
+                  <div id="ops-canvas-world" class="ops-canvas-world">
+                    <div id="ops-lane-band-o2c" class="canvas-lane-band" data-process-id="order_to_cash"></div>
+                    <div id="ops-lane-band-p2p" class="canvas-lane-band" data-process-id="procure_to_pay"></div>
+                    <svg id="ops-flow-svg" class="ops-flow-svg" aria-hidden="true"></svg>
+                    <div id="ops-canvas-edge-labels" class="ops-canvas-edge-labels" aria-hidden="true"></div>
+                    <div id="ops-canvas-nodes" class="ops-canvas-nodes"></div>
+                  </div>
+                  <div id="ops-canvas-controls" class="ops-canvas-controls" aria-label="Canvas controls">
+                    <button id="canvas-zoom-out" type="button" title="Zoom out" aria-label="Zoom out">−</button>
+                    <span id="canvas-zoom-label" class="mono">100%</span>
+                    <button id="canvas-zoom-in" type="button" title="Zoom in" aria-label="Zoom in">+</button>
+                    <button id="canvas-fit-btn" type="button" title="Fit all nodes into view">Fit</button>
+                    <button id="canvas-reset-layout-btn" type="button" title="Reset node positions">Reset layout</button>
+                  </div>
+                  <div id="ops-canvas-legend" class="ops-canvas-legend" aria-label="Arrow legend">
+                    <span class="legend-item"><i class="legend-swatch flow"></i>Process flow</span>
+                    <span class="legend-item"><i class="legend-swatch blocked"></i>Blocked ahead</span>
+                    <span class="legend-item"><i class="legend-swatch replenish"></i>Replenish stock</span>
+                    <span class="legend-item"><i class="legend-swatch consume"></i>Reserve / deduct stock</span>
+                  </div>
+                </div>
+
+                <aside id="ops-inspector-drawer" class="ops-drawer" hidden aria-label="Contextual inspector">
+                  <div class="ops-drawer-header">
+                    <div>
+                      <p id="ops-drawer-kicker" class="module-kicker">INSPECTOR</p>
+                      <h3 id="ops-drawer-title">Select a node or pool</h3>
+                      <p id="ops-drawer-subtitle" class="muted"></p>
+                    </div>
+                    <button id="ops-drawer-close" type="button" class="icon-button" aria-label="Close inspector drawer">×</button>
+                  </div>
+                  <div id="ops-drawer-body" class="ops-drawer-body"></div>
+                </aside>
+              </div>
+
+              <div id="ops-playback-bar" class="ops-playback-bar" hidden>
+                <div class="playback-controls">
+                  <button id="play" type="button" disabled>Play</button>
+                  <button id="pause" type="button" disabled>Pause</button>
+                  <button id="step" type="button" disabled>Step</button>
+                  <input id="scrub" type="range" min="0" max="0" value="0" disabled aria-label="Simulation timeline day" />
+                  <span id="clock" class="mono">Day 0</span>
+                </div>
+                <details id="ops-audit-drawer" class="ops-audit-drawer">
+                  <summary>Trace &amp; audit evidence</summary>
+                  <div id="audit-evidence"></div>
+                  <h4>Ordered process events (first 100)</h4>
+                  <div id="trace-table" class="scroll-table"></div>
+                  <h4>Balanced accounting impacts (first 100)</h4>
+                  <div id="accounting-table" class="scroll-table"></div>
+                </details>
+              </div>
+            </section>
+          </section>
+
+          <section class="page-view" data-page="assistant" hidden>
+            <section class="assistant-workspace" id="assistant-panel">
+              <header class="assistant-toolbar">
+                <div class="assistant-identity">
+                  <span class="assistant-mark" aria-hidden="true">AI</span>
+                  <h2>AI Insights</h2>
+                </div>
+                <div class="assistant-toolbar-actions">
+                  <details class="assistant-about">
+                    <summary>About</summary>
+                    <div class="assistant-boundary-copy">
+                      <b>Evidence first</b>
+                      <p>Numbers come from business tools. Simulations stay separate from Actual State.</p>
+                      <p>Recommendations require human review. External search is optional.</p>
+                    </div>
+                  </details>
+                  <span class="assistant-status"><i aria-hidden="true"></i><span id="assistant-badge">Checking…</span></span>
+                  <button id="assistant-verify-btn" type="button" class="secondary-button-dark">Test connection</button>
+                </div>
+              </header>
+
+              <div class="assistant-conversation">
+                <div id="assistant-welcome" class="assistant-welcome">
+                  <h3>How can I help?</h3>
+                  <div class="assistant-starters" aria-label="Suggested questions">
+                    <button type="button" data-assistant-prompt="Summarize our current sales orders, backlog bottlenecks, and low-stock SKUs.">Snapshot diagnosis</button>
+                    <button type="button" data-assistant-prompt="Which SKUs or backlog sales orders represent the highest pending order value right now?">Top backlog orders</button>
+                    <button type="button" data-assistant-prompt="Run a 30-day what-if simulation adding 1 warehouse worker and summarize the trade-offs.">Test +1 worker</button>
+                    <button type="button" data-assistant-prompt="If we expedite the next open purchase order by 3 days, how does that affect fulfilment and cash?">Expedite supplier</button>
+                  </div>
+                </div>
+                <div id="chat-log" class="chat-log" aria-live="polite" aria-label="Conversation"></div>
+              </div>
+
+              <div class="assistant-composer-wrap">
+                <form id="chat-form" class="assistant-composer">
+                  <textarea id="chat-input" rows="1" maxlength="8000" aria-label="Message the Business Coordinator" placeholder="Ask about your business…"></textarea>
+                  <button type="submit" aria-label="Send message"><span>Send</span><b aria-hidden="true">↑</b></button>
+                </form>
+              </div>
+            </section>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <dialog id="import-dataset-dialog" class="data-upload-dialog" aria-labelledby="import-dataset-title">
+      <div class="dialog-heading">
+        <div><p class="module-kicker">IMPORT DATASET</p><h2 id="import-dataset-title">Replace all data with 8 CSV files</h2></div>
+        <button id="close-import-dataset" class="icon-button" type="button" aria-label="Close import dialog">×</button>
+      </div>
+      <p class="section-lead">Select all 8 files at once, named after their table (<span id="import-dataset-names" class="mono"></span>). Every file is validated first; if any is invalid nothing changes.</p>
+      <form id="import-dataset-form" class="data-upload-form">
+        <label class="full-span">CSV files<input id="import-dataset-files" type="file" accept=".csv,text/csv" multiple required /></label>
+        <label>Data origin
+          <select id="import-dataset-origin"><option value="source">Source</option><option value="synthetic">Synthetic</option></select>
+        </label>
+        <div class="dialog-actions">
+          <button type="submit">Validate &amp; Import</button>
+        </div>
+      </form>
+      <div id="import-dataset-status" class="upload-status" role="status" aria-live="polite"></div>
+    </dialog>
+
+    <script src="/app.js?v=alex-bi-20261206"></script>
+  </body>
+</html>

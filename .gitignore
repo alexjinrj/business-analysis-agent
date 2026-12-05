@@ -1,0 +1,13 @@
+.cache/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.venv/
+.deps/
+.local/
+.env
+.env.*
+!.env.example
+*.db
+__pycache__/
+.DS_Store
