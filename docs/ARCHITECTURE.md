@@ -38,7 +38,7 @@ covers how a request flows, where each number comes from, and the agent's intern
 | :--- | :--- | :--- |
 | Business tables (`db/tables/business.py`) | Customers, items, stock, orders… the real state, plus `dataset_imports` (which dataset is loaded, so the label survives a restart) | Dataset import only |
 | Snapshots (`state_snapshots`, `snapshot_records`) | Frozen copies, one per publish; old ones stay readable so an agent run or a simulation session can still point at the data it used | `db/snapshots.SnapshotStore.create_snapshot` |
-| Side records (`db/tables/simulation.py`, `agent.py`) | Simulation sessions/runs/results, agent runs, tool-call audit | Scenario Lab, AI runtime |
+| Side records (`db/tables/simulation.py`, `agent.py`) | Simulation sessions/runs/results, agent runs, tool-call audit | Operating Model (What-if), AI runtime |
 
 Rules that keep this true:
 
@@ -61,7 +61,7 @@ Rules that keep this true:
 | What the AI can query: datasets, column meanings, relations | `domain/analytics/catalog.py` (+ `query.py` to run a query) | `describe_tables`, `query_snapshot_records` |
 | Order value, backlog, overdue, fulfilment rate | `domain/analytics/metrics.sales_summary` | Dashboard headline, `inspect_snapshot` |
 | Reorder candidates / stock risk | `domain/analytics/metrics.inventory_risk` | Dashboard, `inspect_snapshot` |
-| Queues, blocked orders, drain hours, resource load | `domain/analytics/operation_model.OperationModel` | Process Model tab, `inspect_snapshot`, the 4 `process_*`/`resource_pools`/`stock_positions` AI datasets |
+| Queues, blocked orders, drain hours, resource load | `domain/analytics/operation_model.OperationModel` | Operating Model page, `inspect_snapshot`, the 4 `process_*`/`resource_pools`/`stock_positions` AI datasets |
 | Why a step is stuck (ranked causes) | `domain/analytics/diagnosis.diagnose` | `diagnose_bottleneck` |
 | What a scenario can change, current values | `domain/simulation/levers.simulation_levers` | `GET /api/v1/simulation/levers`, `list_simulation_levers` |
 | Simulation deltas | `domain/simulation/engine.run_simulation` | Operations What-if, `run_what_if_simulation` |
