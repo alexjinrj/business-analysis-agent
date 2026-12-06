@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import hashlib
+import json
+from bisect import insort
+from collections.abc import Hashable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Literal, cast
 
-from domain.serialization import canonical_hash
+from domain.serialization import canonical_hash, canonical_json
 from domain.simulation.models import ActivityRunStatus, StateRecord, StateRecordChange
 from domain.snapshot.models import DataSnapshot
 
@@ -26,18 +30,33 @@ class SimulationState:
     _pending_event_ids: list[str] = field(default_factory=list)
     _event_sequence: int = 0
     _activity_sequence: int = 0
+    # Indexes kept in step with ``records`` by create_record/update, so lookups do not scan
+    # the whole state (which grows with every event and activity run).
+    _ids_by_type: dict[str, list[str]] = field(default_factory=dict, repr=False)
+    _ids_by_kind: dict[str, list[str]] = field(default_factory=dict, repr=False)
+    _field_index: dict[tuple[str, str], dict[Hashable, list[str]]] = field(
+        default_factory=dict, repr=False
+    )
+    _item_cache: dict[str, dict[str, Decimal]] = field(default_factory=dict, repr=False)
+    # record ID -> (record object, its canonical JSON entry). Records are replaced, never
+    # mutated, on update, so an entry is valid while the same object is stored.
+    _json_cache: dict[str, tuple[StateRecord, str]] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        for record_id in sorted(self.records):
+            record = self.records[record_id]
+            self._ids_by_type.setdefault(record.record_type, []).append(record_id)
+            self._ids_by_kind.setdefault(record.record_kind, []).append(record_id)
 
     def records_of_type(self, record_type: str) -> list[StateRecord]:
-        return sorted(
-            (record for record in self.records.values() if record.record_type == record_type),
-            key=lambda record: record.record_id,
-        )
+        """Records of one type, ordered by record ID."""
+
+        return [self.records[i] for i in self._ids_by_type.get(record_type, ())]
 
     def records_of_kind(self, record_kind: str) -> list[StateRecord]:
-        return sorted(
-            (record for record in self.records.values() if record.record_kind == record_kind),
-            key=lambda record: record.record_id,
-        )
+        """Records of one kind, ordered by record ID."""
+
+        return [self.records[i] for i in self._ids_by_kind.get(record_kind, ())]
 
     def record(self, record_id: str) -> StateRecord:
         try:
@@ -45,12 +64,28 @@ class SimulationState:
         except KeyError as exc:
             raise ValueError(f"state record does not exist: {record_id}") from exc
 
+    def _index(self, record_type: str, field_name: str) -> dict[Hashable, list[str]]:
+        key = (record_type, field_name)
+        index = self._field_index.get(key)
+        if index is None:
+            index = {}
+            for record_id in self._ids_by_type.get(record_type, ()):
+                value = self.records[record_id].data.get(field_name)
+                if isinstance(value, Hashable):
+                    index.setdefault(value, []).append(record_id)
+            self._field_index[key] = index
+        return index
+
     def related(self, object_type: str, match_field: str, value: object) -> StateRecord:
-        matches = [
-            record
-            for record in self.records_of_type(object_type)
-            if record.data.get(match_field) == value
-        ]
+        if isinstance(value, Hashable):
+            ids = self._index(object_type, match_field).get(value, [])
+            matches = [self.records[i] for i in ids]
+        else:  # unhashable values cannot be indexed; scan this type only
+            matches = [
+                record
+                for record in self.records_of_type(object_type)
+                if record.data.get(match_field) == value
+            ]
         if len(matches) != 1:
             raise ValueError(
                 f"expected one {object_type} where {match_field}={value!r}; found {len(matches)}"
@@ -66,6 +101,14 @@ class SimulationState:
         data[field_name] = value
         updated = current.model_copy(update={"data": data, "version": current.version + 1})
         self.records[record_id] = updated
+        index = self._field_index.get((current.record_type, field_name))
+        if index is not None:
+            if isinstance(before, Hashable) and record_id in index.get(before, []):
+                index[before].remove(record_id)
+            if isinstance(value, Hashable):
+                index.setdefault(value, []).append(record_id)
+        if current.record_type == "item":
+            self._item_cache.clear()
         self.state_version += 1
         self._pending_changes.append(
             StateRecordChange(
@@ -82,6 +125,14 @@ class SimulationState:
         if record.record_id in self.records:
             raise ValueError(f"state record already exists: {record.record_id}")
         self.records[record.record_id] = record
+        insort(self._ids_by_type.setdefault(record.record_type, []), record.record_id)
+        insort(self._ids_by_kind.setdefault(record.record_kind, []), record.record_id)
+        for (record_type, field_name), index in self._field_index.items():
+            value = record.data.get(field_name)
+            if record_type == record.record_type and isinstance(value, Hashable):
+                index.setdefault(value, []).append(record.record_id)
+        if record.record_type == "item":
+            self._item_cache.clear()
         self.state_version += 1
         self._pending_changes.append(
             StateRecordChange(
@@ -155,7 +206,42 @@ class SimulationState:
         self.update(record_id, "started_hour", simulated_hour)
 
     def state_hash(self, simulated_hour: Decimal) -> str:
-        """Fingerprint of the working copy at one checkpoint (kept byte-compatible)."""
+        """Fingerprint of the working copy at one checkpoint.
+
+        Byte-identical to ``canonical_hash`` of the dict below with ``"records": self.records``,
+        but each record is serialized once per version instead of at every checkpoint.
+        """
+
+        placeholder = "\u0000records\u0000"
+        outer = canonical_json(
+            {
+                "scope_id": self.scope_id,
+                "project_id": self.project_id,
+                "state_version": self.state_version,
+                "simulated_hour": simulated_hour,
+                "as_of_time": None,
+                "process_definition_hash": None,
+                "records": placeholder,
+                "state_type": "simulated",
+            }
+        )
+        entries = []
+        for record_id in sorted(self.records):
+            record = self.records[record_id]
+            cached = self._json_cache.get(record_id)
+            if cached is None or cached[0] is not record:
+                entry = json.dumps(record_id, ensure_ascii=False) + ":" + canonical_json(record)
+                self._json_cache[record_id] = (record, entry)
+            else:
+                entry = cached[1]
+            entries.append(entry)
+        document = outer.replace(
+            json.dumps(placeholder, ensure_ascii=False), "{" + ",".join(entries) + "}", 1
+        )
+        return hashlib.sha256(document.encode("utf-8")).hexdigest()
+
+    def _full_state_hash(self, simulated_hour: Decimal) -> str:
+        """Reference implementation of ``state_hash`` (used by tests)."""
 
         return canonical_hash(
             {
@@ -190,19 +276,23 @@ class SimulationState:
         self._pending_event_ids.clear()
         return changes, event_ids
 
+    def _item_values(self, field_name: str) -> dict[str, Decimal]:
+        cached = self._item_cache.get(field_name)
+        if cached is None:
+            cached = {
+                str(record.data["sku"]): _decimal(record.data[field_name])
+                for record in self.records_of_type("item")
+            }
+            self._item_cache[field_name] = cached
+        return cached
+
     @property
     def item_costs(self) -> dict[str, Decimal]:
-        return {
-            str(record.data["sku"]): _decimal(record.data["standard_cost"])
-            for record in self.records_of_type("item")
-        }
+        return self._item_values("standard_cost")
 
     @property
     def item_prices(self) -> dict[str, Decimal]:
-        return {
-            str(record.data["sku"]): _decimal(record.data["list_price"])
-            for record in self.records_of_type("item")
-        }
+        return self._item_values("list_price")
 
     @property
     def resource_capacities(self) -> dict[str, int]:
@@ -231,6 +321,9 @@ def snapshot_to_state(
             items_by_id[str(record["data"]["id"])] = record["data"]
 
     records: dict[str, StateRecord] = {}
+    # One position per SKU, summed over warehouses: processes look stock up by SKU, and the
+    # operating model aggregates the same way. Per-warehouse quantities are kept for reference.
+    positions: dict[str, dict[str, Any]] = {}
     for source in source_records:
         source_type = str(source["record_type"])
         source_key = str(source["record_key"])
@@ -244,17 +337,19 @@ def snapshot_to_state(
         if source_type == "inventory":
             item = items_by_id[str(data["item_id"])]
             sku = str(item["sku"])
-            record_type = "inventory_position"
-            record_id = f"inventory_position:{sku}:main"
+            warehouse = str(data.get("warehouse") or "main")
             quantity = _decimal(data["quantity"])
-            data = {
-                **data,
-                "sku": sku,
-                "warehouse_id": str(data.get("warehouse", "main")),
-                "quantity_on_hand": quantity,
-                "quantity_reserved": Decimal("0"),
-                "quantity_available": quantity,
-            }
+            position = positions.get(sku)
+            if position is None:
+                positions[sku] = {
+                    **data,
+                    "sku": sku,
+                    "warehouse_quantities": {warehouse: quantity},
+                }
+            else:
+                by_warehouse = position["warehouse_quantities"]
+                by_warehouse[warehouse] = by_warehouse.get(warehouse, Decimal("0")) + quantity
+            continue
         elif source_type == "resource":
             record_type = "resource_capacity"
         elif source_type == "business_object":
@@ -273,6 +368,25 @@ def snapshot_to_state(
             record_type=record_type,
             project_id=snapshot.manifest.company_id,
             data=data,
+            state_type="simulated",
+        )
+
+    for sku, position in positions.items():
+        total = sum(position["warehouse_quantities"].values(), Decimal("0"))
+        record_id = f"inventory_position:{sku}"
+        records[record_id] = StateRecord(
+            record_id=record_id,
+            record_kind="object",
+            record_type="inventory_position",
+            project_id=snapshot.manifest.company_id,
+            data={
+                **position,
+                "warehouse_id": ",".join(sorted(position["warehouse_quantities"])),
+                "quantity": total,
+                "quantity_on_hand": total,
+                "quantity_reserved": Decimal("0"),
+                "quantity_available": total,
+            },
             state_type="simulated",
         )
 

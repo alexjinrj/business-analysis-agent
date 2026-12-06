@@ -186,6 +186,16 @@ def run_session(
     return payload
 
 
+@simulation_router.get("/simulation/runs/{run_id}")
+def get_run(run_id: str, context: ContextDependency) -> dict[str, Any]:
+    """A stored run's trace and accounting entries, read from the database (no re-run)."""
+
+    stored = context.simulations.get_run(run_id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail="simulation run does not exist")
+    return stored
+
+
 @simulation_router.post("/compare")
 def compare(
     request: CompareRequest,

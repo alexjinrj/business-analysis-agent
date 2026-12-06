@@ -30,13 +30,13 @@ def test_spa_references_endpoints_and_controls() -> None:
     assert "/api/overview" in app_js
     assert "/api/v1/operation-model" in app_js
     assert "/api/v1/data/tables" in app_js
-    assert "/run" in app_js
+    assert "/api/simulation/runs/" in app_js  # audit view reads the stored run
     assert "/api/compare" in app_js
     assert "/api/sessions" in app_js
     for control in ("play", "pause", "step", "scrub"):
         assert control in app_js
     assert "node_timeline" in app_js
-    assert "include_trace: true" in app_js
+    assert "event_trace" in app_js and "accounting_impacts" in app_js
     assert "actual_state_unchanged" in app_js
     assert "/fork" in app_js
     assert 'timeZone: "Asia/Singapore"' in app_js

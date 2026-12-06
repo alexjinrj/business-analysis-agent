@@ -130,6 +130,8 @@ class RunContext:
     duration_overrides: dict[tuple[str, str], Decimal] = field(default_factory=dict)
     parameter_overrides: dict[tuple[str, str], Decimal] = field(default_factory=dict)
     busy_hours: dict[str, Decimal] = field(default_factory=dict)
+    # Steps holding a resource right now: activity run ID -> (busy key, start hour).
+    busy_running: dict[str, tuple[str, Decimal]] = field(default_factory=dict)
     cycle_started: dict[str, Decimal] = field(default_factory=dict)
     cycle_elapsed: list[Decimal] = field(default_factory=list)
     cycle_completed: set[str] = field(default_factory=set)
@@ -310,26 +312,26 @@ def _apply_effect(
     bindings: Mapping[str, StateRecord],
 ) -> Generator[simpy.Event, None, None]:
     alias, field_name = effect.target.split(".", 1)
-    record = context.state.record(bindings[alias].record_id)
+    record_id = bindings[alias].record_id
     value = _effect_value(effect, bindings)
-    current = record.data.get(field_name)
-    container = (
-        context.availability.get(record.record_id) if field_name == "quantity_available" else None
-    )
+    container = context.availability.get(record_id) if field_name == "quantity_available" else None
+    if effect.operation != "set" and container is not None:
+        amount = _decimal(value)
+        if effect.operation == "increase":
+            yield container.put(float(amount))
+        else:
+            if not effect.wait_if_insufficient and _decimal(container.level) < amount:
+                raise ValueError(f"insufficient value for {effect.target}")
+            yield container.get(float(amount))
+    # Read the value only now: other orders may have changed it while this one waited.
+    current = context.state.record(record_id).data.get(field_name)
     if effect.operation == "set":
         updated: object = value
     elif effect.operation == "increase":
         updated = _decimal(current or 0) + _decimal(value)
-        if container is not None:
-            yield container.put(float(_decimal(value)))
     else:
-        amount = _decimal(value)
-        if container is not None:
-            if not effect.wait_if_insufficient and _decimal(container.level) < amount:
-                raise ValueError(f"insufficient value for {effect.target}")
-            yield container.get(float(amount))
-        updated = _decimal(current or 0) - amount
-    context.state.update(record.record_id, field_name, updated)
+        updated = _decimal(current or 0) - _decimal(value)
+    context.state.update(record_id, field_name, updated)
 
 
 def _reserve_waiting_effects(
@@ -361,11 +363,9 @@ def _reserve_waiting_effects(
             )
         yield container.get(float(amount))
         context.stock_blocked.discard((subject.record_id, node_key))
-        context.state.update(
-            record.record_id,
-            field_name,
-            _decimal(record.data[field_name]) - amount,
-        )
+        # Re-read after the wait: allocations and receipts by other orders happened meanwhile.
+        current = context.state.record(record.record_id).data[field_name]
+        context.state.update(record.record_id, field_name, _decimal(current) - amount)
 
 
 def _duration_wait(
@@ -451,13 +451,26 @@ def _next_activity(
     return matches[0]
 
 
+def _counts_toward_cycle(definition: ProcessDefinition, start_activity_id: str) -> bool:
+    """Only orders that start at or before the completion step have a cycle to measure.
+
+    An invoiced order that only waits for payment already passed the completion step.
+    """
+
+    if definition.cycle_metrics is None:
+        return False
+    ids = [activity.id for activity in definition.activities]
+    completion = definition.cycle_metrics.completion_activity_id
+    return start_activity_id in ids and ids.index(start_activity_id) <= ids.index(completion)
+
+
 def _run_workflow(
     context: RunContext,
     definition: ProcessDefinition,
     subject_id: str,
     initial_activity_id: str,
 ) -> Generator[simpy.Event, None, None]:
-    if definition.cycle_metrics is not None:
+    if _counts_toward_cycle(definition, initial_activity_id):
         context.cycle_started[subject_id] = context.now
     activity_id: str | None = initial_activity_id
     while activity_id is not None:
@@ -477,12 +490,15 @@ def _run_workflow(
         if activity.on_start is not None:
             context.record_event(activity.on_start, definition.process_id, activity.id, bindings)
         started = context.now
+        busy_key = f"{definition.process_id}.{activity.id}"
+        if resource is not None:
+            context.busy_running[activity_run_id] = (busy_key, started)
         yield context.env.process(
             _duration_wait(context, definition.process_id, activity.id, activity.duration, bindings)
         )
         if resource is not None:
             yield context.pools[resource].release()
-            busy_key = f"{definition.process_id}.{activity.id}"
+            context.busy_running.pop(activity_run_id, None)
             context.busy_hours[busy_key] = context.busy_hours.get(busy_key, Decimal("0")) + (
                 context.now - started
             )
@@ -905,8 +921,11 @@ def _result_metrics(context: RunContext) -> SimulationMetrics:
     active = len(context.cycle_started)
     fulfilled = len(context.cycle_completed)
     fulfilment = Decimal(fulfilled) / active if active else Decimal("1")
+    busy = dict(context.busy_hours)
+    for key, started in context.busy_running.values():  # still working at the horizon
+        busy[key] = busy.get(key, Decimal("0")) + (context.horizon_hours - started)
     utilization: dict[str, Decimal] = {}
-    for key, hours in sorted(context.busy_hours.items()):
+    for key, hours in sorted(busy.items()):
         process_id, activity_id = key.split(".", 1)
         resource = context.config.resource(_process_id(process_id), activity_id)
         if resource is None:
@@ -943,6 +962,75 @@ def _result_metrics(context: RunContext) -> SimulationMetrics:
     )
 
 
+def resume_activity(definition: ProcessDefinition, record: StateRecord) -> str | None:
+    """The step an order continues from, or None if it has nothing left to do.
+
+    An order's ``current_activity_id`` is the step it reached. If its status is the status that
+    step itself sets (``approved`` after approve_order, ``shipped`` after ship_goods), the step
+    already happened and its effects are in the data, so the order continues with the next
+    step. Otherwise the step is still to do (``backlog`` at allocate_inventory).
+    """
+
+    current = str(record.data.get("current_activity_id") or definition.initial_activity_id)
+    if current not in {activity.id for activity in definition.activities}:
+        current = definition.initial_activity_id
+    activity = definition.activity(current)
+    produced = {
+        str(effect.value)
+        for effect in activity.operations
+        if effect.operation == "set" and effect.target == "subject.status"
+    }
+    if str(record.data.get("status", "")) not in produced:
+        return current
+    if not activity.next:
+        return None  # terminal step done
+    if len(activity.next) == 1 and not activity.next[0].conditions:
+        return activity.next[0].target
+    return current  # branching step: let the step decide where to go
+
+
+def _allocation_window(definition: ProcessDefinition) -> set[str]:
+    """Steps after the stock gate up to the step that consumes the reservation."""
+
+    ids = [activity.id for activity in definition.activities]
+    gate = next(
+        (i for i, a in enumerate(definition.activities)
+         if any(op.wait_if_insufficient for op in a.operations)),
+        None,
+    )
+    release = next(
+        (i for i, a in enumerate(definition.activities)
+         if any(op.operation == "decrease" and op.target.endswith(".quantity_reserved")
+                for op in a.operations)),
+        None,
+    )
+    if gate is None or release is None or release <= gate:
+        return set()
+    return set(ids[gate + 1 : release + 1])
+
+
+def _start_order(record: StateRecord, snapshot_time: datetime) -> tuple[int, datetime, str]:
+    """Same order as the operating model's stock gate: priority, then time at the step."""
+
+    entered = parse_datetime(record.data.get("entered_node_at")) or snapshot_time
+    number = str(record.data.get("object_number", ""))
+    return (-int(record.data.get("priority", 0)), entered, number)
+
+
+def scenario_event_hash(scenario_events: list[ScenarioEvent]) -> str:
+    """Order-independent fingerprint of a scenario's events."""
+
+    ordered = _sorted_events(scenario_events)
+    return canonical_hash([event.model_dump(mode="json") for event in ordered])
+
+
+def _sorted_events(scenario_events: list[ScenarioEvent]) -> list[ScenarioEvent]:
+    return sorted(
+        scenario_events,
+        key=lambda item: (item.effective_day, item.event_type, canonical_json(item.payload)),
+    )
+
+
 def run_simulation(
     snapshot: DataSnapshot,
     scenario_events: list[ScenarioEvent],
@@ -950,19 +1038,51 @@ def run_simulation(
     random_seed: int,
     *,
     config_dir: Path | None = None,
+    catalog: RuntimeProcessCatalog | None = None,
 ) -> SimulationRunResult:
-    """Interpret validated activity YAML against a detached DataSnapshot."""
+    """Interpret validated activity YAML against a detached DataSnapshot.
+
+    Pass the ``catalog`` the application loaded (``BC_CONFIG_DIR``) so the run uses the same
+    process definitions the API shows; ``config_dir`` loads one instead.
+    """
     if horizon_days <= 0:
         raise ValueError("horizon_days must be greater than zero")
     state = snapshot_to_state(snapshot)
     snapshot_time = snapshot.manifest.as_of_time
     snapshot_hash = snapshot.manifest.content_hash
-    config = load_runtime_process_catalog(config_dir)
-    events = sorted(
-        scenario_events,
-        key=lambda item: (item.effective_day, item.event_type, canonical_json(item.payload)),
-    )
-    scenario_hash = canonical_hash([event.model_dump(mode="json") for event in events])
+    config = catalog if catalog is not None else load_runtime_process_catalog(config_dir)
+    events = _sorted_events(scenario_events)
+    scenario_hash = scenario_event_hash(events)
+
+    # Which orders run, and from which step (see resume_activity), in priority order.
+    starts: list[tuple[ProcessDefinition, StateRecord, str]] = []
+    for definition in config.definitions.values():
+        subjects = sorted(
+            (
+                record
+                for record in state.records_of_type(definition.primary_object_type)
+                if str(record.data.get("status")) in definition.active_statuses
+            ),
+            key=lambda record: _start_order(record, snapshot_time),
+        )
+        for subject in subjects:
+            start = resume_activity(definition, subject)
+            if start is not None:
+                starts.append((definition, subject, start))
+
+    # Orders past the stock gate but not yet shipped already hold their stock.
+    for definition, subject, start in starts:
+        if start in _allocation_window(definition):
+            position = state.related("inventory_position", "sku", subject.data.get("sku"))
+            quantity = _decimal(subject.data.get("quantity", 0))
+            reserved = _decimal(position.data["quantity_reserved"]) + quantity
+            state.update(position.record_id, "quantity_reserved", reserved)
+            state.update(
+                position.record_id,
+                "quantity_available",
+                max(Decimal("0"), _decimal(position.data["quantity_on_hand"]) - reserved),
+            )
+    state.drain_checkpoint_changes()
     env = simpy.Environment()
     pools = {
         name: CapacityPool(env, capacity) for name, capacity in state.resource_capacities.items()
@@ -994,15 +1114,8 @@ def run_simulation(
             if event.effective_day == 0:
                 _set_definition_override(context, event)
 
-    for definition in config.definitions.values():
-        subjects = [
-            record
-            for record in state.records_of_type(definition.primary_object_type)
-            if str(record.data.get("status")) in definition.active_statuses
-        ]
-        for subject in subjects:
-            start = str(subject.data.get("current_activity_id", definition.initial_activity_id))
-            env.process(_run_workflow(context, definition, subject.record_id, start))
+    for definition, subject, start in starts:
+        env.process(_run_workflow(context, definition, subject.record_id, start))
 
     scenario_sequence = 0
     for event in events:

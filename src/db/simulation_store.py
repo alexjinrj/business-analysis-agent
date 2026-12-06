@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import uuid
+from collections import OrderedDict
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import cast
+from threading import Lock
+from typing import Any, cast
 
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, literal_column, select
 from sqlalchemy.orm import Session
 
 from db.tables.simulation import (
@@ -17,16 +19,34 @@ from db.tables.simulation import (
 )
 from db.tables.snapshots import StateSnapshotRow
 from domain.model_types import ScenarioEventType
-from domain.simulation.engine import run_simulation
+from domain.process.catalog import RuntimeProcessCatalog, load_runtime_process_catalog
+from domain.simulation.engine import run_simulation, scenario_event_hash
 from domain.simulation.models import ScenarioEvent, SimulationRunResult, SimulationSession
 from domain.snapshot.models import DataSnapshot
 
+RunKey = tuple[str, str, str, str, str, int, int]
+
 
 class SimulationService:
-    """Persist scenario metadata while keeping execution detached from ORM state."""
+    """Persist scenario metadata while keeping execution detached from ORM state.
 
-    def __init__(self, engine: Engine) -> None:
+    Runs use ``catalog``, the process definitions the application loaded (``BC_CONFIG_DIR``).
+    A run is deterministic in its inputs, so the last few results are kept in memory and a
+    repeated run with the same inputs returns the stored result instead of simulating again.
+    """
+
+    def __init__(
+        self,
+        engine: Engine,
+        catalog: RuntimeProcessCatalog | None = None,
+        *,
+        cache_size: int = 8,
+    ) -> None:
         self.engine = engine
+        self.catalog = catalog if catalog is not None else load_runtime_process_catalog()
+        self._cache: OrderedDict[RunKey, SimulationRunResult] = OrderedDict()
+        self._cache_size = cache_size
+        self._cache_lock = Lock()
 
     def create_session(
         self, base_snapshot_id: str, name: str, description: str = ""
@@ -134,12 +154,22 @@ class SimulationService:
         configured = self.get_session(session_id)
         if configured.base_snapshot_id != snapshot.manifest.snapshot_id:
             raise ValueError("snapshot does not match the simulation session")
-        result = run_simulation(
-            snapshot,
-            list(configured.scenario_events),
+        events = list(configured.scenario_events)
+        key: RunKey = (
+            session_id,
+            snapshot.manifest.snapshot_id,
+            snapshot.manifest.content_hash,
+            self.catalog.content_hash,
+            scenario_event_hash(events),
             horizon_days,
             random_seed,
         )
+        with self._cache_lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                self._cache.move_to_end(key)
+                return cached
+        result = run_simulation(snapshot, events, horizon_days, random_seed, catalog=self.catalog)
         persisted_run_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{session_id}:{result.result_hash}"))
         result = result.model_copy(update={"simulation_run_id": persisted_run_id})
         with Session(self.engine) as database, database.begin():
@@ -180,7 +210,51 @@ class SimulationService:
                             lines=[line.model_dump(mode="json") for line in impact.lines],
                         )
                     )
+        with self._cache_lock:
+            self._cache[key] = result
+            while len(self._cache) > self._cache_size:
+                self._cache.popitem(last=False)
         return result
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        """A stored run with its trace and accounting entries, read back without simulating."""
+
+        with Session(self.engine) as database:
+            run = database.get(SimulationRunRow, run_id)
+            if run is None:
+                return None
+            stored = database.scalars(
+                select(SimulationResultRow).where(SimulationResultRow.simulation_run_id == run_id)
+            ).first()
+            impacts = database.scalars(
+                select(AccountingImpactRow)
+                .where(AccountingImpactRow.simulation_run_id == run_id)
+                # rowid keeps insertion (simulation) order within the same hour
+                .order_by(AccountingImpactRow.simulated_hour, literal_column("rowid"))
+            ).all()
+            return {
+                "simulation_run_id": run.id,
+                "simulation_session_id": run.simulation_session_id,
+                "snapshot_hash": run.snapshot_hash,
+                "process_definition_version": run.process_definition_version,
+                "process_definition_hash": run.process_definition_hash,
+                "scenario_event_hash": run.scenario_event_hash,
+                "horizon_days": run.horizon_days,
+                "random_seed": run.random_seed,
+                "result_hash": run.result_hash,
+                "status": run.status,
+                "summary_metrics": stored.summary_metrics if stored else {},
+                "event_trace": stored.event_trace if stored else [],
+                "accounting_impacts": [
+                    {
+                        "event_type": impact.event_type,
+                        "object_id": impact.object_id,
+                        "simulated_hour": impact.simulated_hour,
+                        "lines": impact.lines,
+                    }
+                    for impact in impacts
+                ],
+            }
 
     def compare_runs(
         self, baseline: SimulationRunResult, alternative: SimulationRunResult

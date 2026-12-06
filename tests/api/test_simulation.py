@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
 
@@ -108,3 +109,37 @@ def test_inventory_replenishment_event_endpoint(client: TestClient) -> None:
         item["event_type"] == "inventory_replenished"
         for item in run.json()["event_trace"]
     )
+
+
+def test_audit_reads_the_stored_run_without_simulating(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import db.simulation_store as simulation_store
+
+    baseline_id = _session(client, "Baseline")
+    alt_id = _session(client, "Warehouse +1")
+    preset = client.post(
+        f"/api/sessions/{alt_id}/events/preset",
+        json={"preset": "warehouse_capacity_increase", "workers": 1},
+    )
+    assert preset.status_code == 200, preset.text
+    spec = {
+        "baseline": {"session_id": baseline_id, "horizon_days": 10, "random_seed": 42},
+        "alternative": {"session_id": alt_id, "horizon_days": 10, "random_seed": 42},
+    }
+    compared = client.post("/api/compare", json=spec)
+    assert compared.status_code == 200, compared.text
+    run_id = compared.json()["alternative"]["simulation_run_id"]
+
+    def no_simulation(*args: object, **kwargs: object) -> None:
+        raise AssertionError("reading a stored run must not simulate")
+
+    monkeypatch.setattr(simulation_store, "run_simulation", no_simulation)
+    stored = client.get(f"/api/simulation/runs/{run_id}")
+    assert stored.status_code == 200, stored.text
+    body = stored.json()
+    assert body["result_hash"] == compared.json()["alternative"]["result_hash"]
+    assert body["event_trace"] and body["accounting_impacts"]
+    # comparing again with the same inputs reuses the results too
+    assert client.post("/api/compare", json=spec).status_code == 200
+    assert client.get("/api/simulation/runs/not-a-run").status_code == 404

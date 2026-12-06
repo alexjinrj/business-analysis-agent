@@ -2360,14 +2360,9 @@ async function loadLazyAuditEvidence() {
   const altSessionId = state.whatif.altSessionId;
   const altRunId = state.whatif.compareResult?.alternative?.simulation_run_id;
   if (!altSessionId || !altRunId || state.whatif.auditLoadedRunId === altRunId) return;
-  const result = await api(`/api/sessions/${altSessionId}/run`, {
-    method: "POST",
-    body: JSON.stringify({
-      horizon_days: state.whatif.horizonDays,
-      random_seed: state.whatif.seed,
-      include_trace: true,
-    }),
-  });
+  // Read the stored run: the comparison already simulated it, so nothing runs again.
+  const result = await api(`/api/simulation/runs/${encodeURIComponent(altRunId)}`);
+  result.actual_state_unchanged = state.whatif.compareResult.alternative.actual_state_unchanged;
   state.whatif.auditLoadedRunId = altRunId;
   renderAudit(result);
 }

@@ -155,6 +155,8 @@ def _datetime(value: str) -> datetime:
 
 def _decimal(value: str, *, positive: bool = False, nonnegative: bool = False) -> Decimal:
     result = Decimal(value)
+    if not result.is_finite():  # Decimal accepts "Infinity" and "NaN"; metrics cannot
+        raise ValueError("must be a finite number")
     if positive and result <= 0:
         raise ValueError("must be greater than zero")
     if nonnegative and result < 0:

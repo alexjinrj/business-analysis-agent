@@ -3,7 +3,8 @@ process_id: procure_to_pay
 version: 2
 label: Procure to Pay
 primary_object_type: purchase_order
-active_statuses: [open]
+# Every status of an order that still has work left; see engine.resume_activity.
+active_statuses: [evaluating, open, ordered, received, invoiced]
 initial_activity_id: evaluate_reorder
 terminal_activity_ids: [pay_supplier]
 

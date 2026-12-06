@@ -48,7 +48,7 @@ class DemoContext:
         self.engine = engine
         self.base_snapshot_id = base_snapshot_id
         self.snapshots = SnapshotStore(engine)
-        self.simulations = SimulationService(engine)
+        self.simulations = SimulationService(engine, process_catalog)
         self.process_catalog = process_catalog
 
     @classmethod

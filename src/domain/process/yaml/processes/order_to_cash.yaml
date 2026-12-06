@@ -3,7 +3,8 @@ process_id: order_to_cash
 version: 2
 label: Order to Cash
 primary_object_type: sales_order
-active_statuses: [open, backlog]
+# Every status of an order that still has work left; see engine.resume_activity.
+active_statuses: [open, credit_review, approved, backlog, picking, shipped, invoiced]
 initial_activity_id: receive_order
 terminal_activity_ids: [collect_customer_payment]
 cycle_metrics:

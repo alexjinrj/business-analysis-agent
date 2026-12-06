@@ -75,12 +75,26 @@ Rules that keep this true:
 If the assistant and the UI ever disagree on a number, the bug is in one of these modules,
 not in the caller.
 
+**How a simulation starts from the snapshot** (`domain/simulation/engine.py`):
+
+- Every order with work left runs (each process's `active_statuses`), starting from
+  `resume_activity`. If the order's status is the one its current step sets (`approved`,
+  `shipped`, `received`, `invoiced`), that step already happened and the order continues
+  with the next one; otherwise the step is still to do (`backlog` at allocate_inventory).
+  Nothing that is already in the data (shipments, receipts, invoices) is applied twice.
+- Orders start in the operating model's stock-gate order: priority, then time at the step.
+  Orders already past allocation hold their stock as reserved.
+- Stock is one position per SKU, summed over warehouses, as in the operating model.
+- Runs use the process definitions the app loaded (`BC_CONFIG_DIR`). A run is deterministic
+  in its inputs; `SimulationService` keeps recent results in memory, so repeating a run or
+  comparing again does not simulate twice.
+
 ## 4. HTTP API
 
 | Router | Endpoints |
 | :--- | :--- |
 | `routes/data.py` | `GET /api/overview`, `/api/processes`, `/api/v1/operation-model`, `/api/snapshot`; `GET /api/v1/data/` `tables`, `schemas`, `tables/{id}/template`; `POST /api/v1/data/import` (8 CSV files), `POST /api/v1/data/import/demo` |
-| `routes/simulation.py` | `GET /api/v1/simulation/levers`; `POST /api/sessions`, `GET /api/sessions/{id}`, `POST /api/sessions/{id}/events` (staff, step duration, process parameter, supplier delivery, stock arrival, new order), `/events/preset`, `/fork`, `/run`, `POST /api/compare` |
+| `routes/simulation.py` | `GET /api/v1/simulation/levers`; `POST /api/sessions`, `GET /api/sessions/{id}`, `POST /api/sessions/{id}/events` (staff, step duration, process parameter, supplier delivery, stock arrival, new order), `/events/preset`, `/fork`, `/run`, `POST /api/compare`, `GET /api/simulation/runs/{id}` (a stored run's trace and accounting entries, read without simulating again) |
 | `routes/agent.py` | `POST /api/assistant`, `POST /api/assistant/stream` (SSE; adds an `approval_required` event), `GET /api/assistant/runs/{id}`, `GET /api/assistant/status` |
 | `routes/approvals.py` | `GET /api/v1/approvals[?status=]`, `GET /api/v1/approvals/{id}` (with `snapshot_changed` and any drafts), `POST /api/v1/approvals/{id}/decision` (localhost or `X-Upload-Token`), `GET /api/v1/purchase-order-drafts`, `GET /api/v1/purchase-order-drafts.csv` |
 
