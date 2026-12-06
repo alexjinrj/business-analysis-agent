@@ -25,6 +25,9 @@
           <button type="button" data-page-target="assistant" aria-label="AI Insights" title="AI Insights">
             <span class="nav-icon">03</span><span><b>AI Insights</b><small>Streaming analysis &amp; evidence</small></span>
           </button>
+          <button type="button" data-page-target="approvals" aria-label="Approvals" title="Approvals">
+            <span class="nav-icon">04</span><span><b>Approvals</b><small>Human sign-off on AI actions</small></span>
+          </button>
         </nav>
 
         <button id="sidebar-ai-status" class="sidebar-footer ai-link-status" type="button" data-health="checking" title="Click to test the AI connection">
@@ -304,6 +307,30 @@
                   <textarea id="chat-input" rows="1" maxlength="8000" aria-label="Message the Business Coordinator" placeholder="Ask about your business…"></textarea>
                   <button type="submit" aria-label="Send message"><span>Send</span><b aria-hidden="true">↑</b></button>
                 </form>
+              </div>
+            </section>
+          </section>
+
+          <section class="page-view" data-page="approvals" hidden>
+            <section class="panel approvals-panel" aria-labelledby="approvals-heading">
+              <header class="approvals-toolbar">
+                <div>
+                  <h2 id="approvals-heading">Waiting for a decision</h2>
+                  <p class="section-lead">The AI can only <em>propose</em> actions. Approving one saves a purchase-order draft; it never changes the imported data or contacts a supplier. Names entered here are self-reported (no sign-in in this demo).</p>
+                </div>
+                <div class="approvals-actions">
+                  <label class="approvals-token">Access token <small>(only if BC_UPLOAD_TOKEN is set)</small><input id="approval-token" type="password" autocomplete="off" /></label>
+                  <button id="approvals-refresh-btn" type="button" class="secondary-button-dark">Refresh</button>
+                  <a class="evidence-link-btn" href="/api/v1/purchase-order-drafts.csv">Export approved drafts (CSV)</a>
+                </div>
+              </header>
+              <div id="approvals-pending" class="approvals-pending"></div>
+              <h3 class="approvals-subheading">Decided</h3>
+              <div class="table-scroll">
+                <table class="approvals-table">
+                  <thead><tr><th>Request</th><th>Status</th><th>Decided by</th><th>Reason</th><th>Trace</th></tr></thead>
+                  <tbody id="approvals-decided-body"></tbody>
+                </table>
               </div>
             </section>
           </section>

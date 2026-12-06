@@ -73,5 +73,12 @@ def test_audit_key_migration_preserves_rows(tmp_path: Path) -> None:
         assert len(rows) == 1
         assert rows[0].tool_call_id == "call_0"
         assert rows[0].id != "call_0"
+        from db.audit_chain import verify_chain
+
+        with engine.connect() as conn:  # 0012 chained the pre-existing row
+            assert verify_chain(conn).ok
+        assert {"approval_requests", "purchase_order_drafts"} <= set(
+            inspect(engine).get_table_names()
+        )
     finally:
         engine.dispose()

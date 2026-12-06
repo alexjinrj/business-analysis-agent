@@ -1,8 +1,9 @@
-"""Unified local operational CLI: serve, seed, and migrate."""
+"""Unified local operational CLI: serve, seed, migrate, and audit."""
 
 from __future__ import annotations
 
 import argparse
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -47,12 +48,30 @@ def _cmd_migrate(args: argparse.Namespace) -> None:
 
     db_path = load_settings().db_path.resolve()
     print(f"Target database: {db_path}")
-    print("Target revision: head (0011_audit_server_keys)")
+    print("Target revision: head (0012_human_approval)")
     if not args.apply:
         print("Preview only. Stop API, back up this database, then rerun with --apply.")
         return
     run_migrations(db_path)
     print("Runtime database migration completed.")
+
+
+def _cmd_audit_verify(args: argparse.Namespace) -> None:
+    """Recompute the tool-call audit hash chain and report the first broken row."""
+
+    from db.audit_chain import verify_chain
+
+    db_path = Path(args.database) if args.database else load_settings().db_path
+    if not db_path.is_file():
+        print(f"No database at {db_path}")
+        sys.exit(2)
+    engine = make_engine(sqlite_url(db_path))
+    create_schema(engine)  # brings older databases up to date, chaining existing rows
+    with engine.connect() as conn:
+        report = verify_chain(conn)
+    print(report.describe())
+    if not report.ok:
+        sys.exit(1)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -78,6 +97,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--apply", action="store_true", help="Apply after stopping API and backing up DB"
     )
     migrate.set_defaults(func=_cmd_migrate)
+
+    audit = subparsers.add_parser("audit", help="Audit log tools")
+    audit_sub = audit.add_subparsers(dest="audit_command", required=True)
+    verify = audit_sub.add_parser("verify", help="Verify the tamper-evident audit hash chain")
+    verify.add_argument("--database", default=None)
+    verify.set_defaults(func=_cmd_audit_verify)
 
     return parser
 

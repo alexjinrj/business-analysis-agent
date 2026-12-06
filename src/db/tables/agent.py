@@ -39,3 +39,8 @@ class ToolCallAuditRow(Base):
     error_code: Mapped[str | None] = mapped_column(String(80), nullable=True)
     duration_ms: Mapped[int] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    approval_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    # Tamper-evident chain (see db.audit_chain): row_hash = sha256(prev_hash + row content).
+    seq: Mapped[int | None] = mapped_column(Integer, nullable=True, unique=True)
+    prev_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    row_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)

@@ -23,7 +23,7 @@ from agent.tools import (
 )
 from db.agent_store import AgentStore
 from db.engine import make_engine
-from db.schema_upgrades import upgrade_tool_call_audit_keys
+from db.schema_upgrades import upgrade_legacy_schema, upgrade_tool_call_audit_keys
 from db.tables.agent import ToolCallAuditRow
 
 
@@ -180,6 +180,7 @@ def test_legacy_audit_table_is_upgraded_in_place() -> None:
         )
         assert upgrade_tool_call_audit_keys(conn) is True
         assert upgrade_tool_call_audit_keys(conn) is False  # idempotent
+        upgrade_legacy_schema(conn)  # then the hash-chain columns (0012)
 
     store = AgentStore(engine)
     ctx = ToolExecutionContext(snapshot_id="s", agent_run_id="run-2", conversation_id="conv-9")

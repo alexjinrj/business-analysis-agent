@@ -69,6 +69,21 @@ def extract_evidence_digests(evidence: list[dict[str, Any]]) -> list[EvidenceDig
 
     digests: list[EvidenceDigest] = []
     for item in evidence:
+        if item.get("status") == "pending_approval":
+            raw_data = item.get("data")
+            request: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+            approval_id = str(item.get("approval_id") or request.get("approval_id") or "")
+            digests.append(
+                EvidenceDigest(
+                    tool_name=str(item.get("tool_name") or "unknown"),
+                    status="pending_approval",
+                    reference_ids={"approval_id": approval_id} if approval_id else {},
+                    summary=str(request.get("summary") or "")[:300],
+                    approval_id=approval_id or None,
+                    approval_status="pending",
+                )
+            )
+            continue
         if item.get("status") != "ok":
             continue
         tool_name = str(item.get("tool_name") or "unknown")
@@ -114,6 +129,15 @@ def extract_evidence_digests(evidence: list[dict[str, Any]]) -> list[EvidenceDig
     return digests
 
 
+def _digest_line(digest: EvidenceDigest) -> str:
+    if digest.approval_id:
+        return (
+            f"approval request {digest.approval_id} ({digest.tool_name}: {digest.summary}) "
+            f"status={digest.approval_status or 'unknown'}"
+        )
+    return digest.summary
+
+
 def build_context_messages(
     turns: list[TurnRecord],
     *,
@@ -128,7 +152,7 @@ def build_context_messages(
     # Step 2: Pair each turn into its user/assistant message block with compact ID/metric digest.
     turn_blocks: list[list[dict[str, Any]]] = []
     for turn in completed:
-        digest_lines = [d.summary for d in turn.evidence_digests if d.summary]
+        digest_lines = [_digest_line(d) for d in turn.evidence_digests if d.summary]
         user_content = turn.user_message[:8000]
         assistant_content = turn.reply[:8000]
         if digest_lines:

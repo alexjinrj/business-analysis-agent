@@ -22,6 +22,10 @@ class ToolRegistry:
             raise ValueError(f"Tool name must be non-empty and unique: {spec.name!r}")
         if spec.access not in ALLOWED_AGENT_ACCESS:
             raise ValueError(f"Disallowed tool access mode: {spec.access!r}")
+        if (spec.access == "act") != spec.requires_approval:
+            raise ValueError(f"{spec.name}: act tools, and only act tools, require approval")
+        if spec.access == "act" and spec.preview is None:
+            raise ValueError(f"{spec.name}: act tools need a preview for the approver")
         self._specs[spec.name] = spec
 
     def get(self, name: str) -> ToolSpec[Any] | None:
@@ -30,7 +34,12 @@ class ToolRegistry:
     def specs(self) -> tuple[ToolSpec[Any], ...]:
         return tuple(self._specs.values())
 
-    def active_specs(self, active_skills: Sequence[str] | None = None) -> tuple[ToolSpec[Any], ...]:
+    def active_specs(
+        self,
+        active_skills: Sequence[str] | None = None,
+        *,
+        exclude_access: frozenset[str] = frozenset(),
+    ) -> tuple[ToolSpec[Any], ...]:
         """Return specs unlocked by core tags plus any currently activated skills."""
 
         allowed_tags = {"core"}
@@ -40,6 +49,7 @@ class ToolRegistry:
             spec
             for spec in self._specs.values()
             if spec.access in ALLOWED_AGENT_ACCESS
+            and spec.access not in exclude_access
             and any(tag in allowed_tags for tag in spec.skill_tags)
         )
 
@@ -50,8 +60,14 @@ class ToolRegistry:
         return [spec.public_definition() for spec in selected]
 
     def openai_tool_schemas(
-        self, active_skills: Sequence[str] | None = None
+        self,
+        active_skills: Sequence[str] | None = None,
+        *,
+        exclude_access: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         """Export OpenAI Function Calling tool definitions for active skills."""
 
-        return [spec.openai_schema() for spec in self.active_specs(active_skills)]
+        return [
+            spec.openai_schema()
+            for spec in self.active_specs(active_skills, exclude_access=exclude_access)
+        ]

@@ -4,7 +4,7 @@ Import row classes from their module (``db.tables.business`` …). Importing thi
 registers every table on ``Base.metadata`` (used by ``create_schema`` and Alembic).
 """
 
-from db.tables import agent, business, simulation, snapshots
+from db.tables import agent, approvals, business, simulation, snapshots
 from db.tables.base import Base
 
-__all__ = ["Base", "agent", "business", "simulation", "snapshots"]
+__all__ = ["Base", "agent", "approvals", "business", "simulation", "snapshots"]

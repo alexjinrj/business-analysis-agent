@@ -61,11 +61,12 @@ def test_index_has_unified_operations_flow_map() -> None:
     assert 'id="ops-mode-whatif"' in index
     assert 'id="whatif-run-btn"' in index
     assert 'id="ops-inspector-drawer"' in index
-    assert index.count("data-page-target=") == 3
-    assert index.count("data-page=") == 3
+    assert index.count("data-page-target=") == 4
+    assert index.count("data-page=") == 4
     assert 'data-page="overview"' in index
     assert 'data-page="operations"' in index
     assert 'data-page="assistant"' in index
+    assert 'data-page="approvals"' in index
     assert 'data-page="simulation"' not in index
     assert 'data-page="crm"' not in index
     assert 'data-page="sales"' not in index

@@ -107,7 +107,69 @@ def upgrade_tool_call_audit_keys(conn: Connection) -> bool:
     return True
 
 
+def upgrade_tool_call_audit_chain(conn: Connection) -> bool:
+    """Add ``approval_id`` and the hash-chain columns, then chain any unchained rows (0012).
+
+    Unchained rows (existing audit history) are appended to the chain in ``created_at``
+    order, so verification covers them from now on. Returns True if anything changed.
+    """
+
+    from db.audit_chain import GENESIS_HASH, compute_row_hash
+
+    columns = _columns(conn, "tool_call_audit")
+    if not columns:
+        return False
+    changed = False
+    for name, ddl in (
+        ("approval_id", "VARCHAR(36)"),
+        ("seq", "INTEGER"),
+        ("prev_hash", "VARCHAR(64)"),
+        ("row_hash", "VARCHAR(64)"),
+    ):
+        if name not in columns:
+            conn.execute(sa.text(f"ALTER TABLE tool_call_audit ADD COLUMN {name} {ddl}"))
+            changed = True
+    if changed:
+        conn.execute(
+            sa.text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_tool_call_audit_seq ON tool_call_audit (seq)"
+            )
+        )
+        conn.execute(
+            sa.text(
+                "CREATE INDEX IF NOT EXISTS ix_tool_call_audit_approval_id"
+                " ON tool_call_audit (approval_id)"
+            )
+        )
+
+    last = conn.execute(
+        sa.text(
+            "SELECT seq, row_hash FROM tool_call_audit WHERE seq IS NOT NULL"
+            " ORDER BY seq DESC LIMIT 1"
+        )
+    ).first()
+    seq = int(last.seq) if last else 0
+    prev = str(last.row_hash) if last else GENESIS_HASH
+    unchained = conn.execute(
+        sa.text("SELECT * FROM tool_call_audit WHERE seq IS NULL ORDER BY created_at, id")
+    ).mappings().all()
+    for row in unchained:
+        seq += 1
+        values = {**row, "seq": seq}
+        row_hash = compute_row_hash(prev, values)
+        conn.execute(
+            sa.text(
+                "UPDATE tool_call_audit SET seq = :seq, prev_hash = :prev, row_hash = :hash"
+                " WHERE id = :id"
+            ),
+            {"seq": seq, "prev": prev, "hash": row_hash, "id": row["id"]},
+        )
+        prev = row_hash
+    return changed or bool(unchained)
+
+
 def upgrade_legacy_schema(conn: Connection) -> None:
     """Apply every in-place upgrade (idempotent)."""
 
     upgrade_tool_call_audit_keys(conn)
+    upgrade_tool_call_audit_chain(conn)

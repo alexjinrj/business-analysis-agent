@@ -5,7 +5,6 @@ changes only by importing a complete, validated dataset; what-ifs happen in simu
 
 from __future__ import annotations
 
-import secrets
 import tempfile
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -16,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from api.app import get_context
 from api.context import DemoContext
+from api.security import authorize_local_or_token
 from api.views import BusinessDashboardService, build_data_tables, load_all_processes
 from db.ingest import contract
 from db.ingest.importer import CsvImporter, import_demo_dataset
@@ -47,16 +47,7 @@ class DemoDatasetPayload(BaseModel):
 def _authorize_import(request: Request, supplied: str | None) -> None:
     """Allow imports with a valid BC_UPLOAD_TOKEN, or loopback-only local dev without a token."""
 
-    configured = request.app.state.settings.upload_token
-    if configured is not None:
-        if supplied is None or not secrets.compare_digest(supplied, configured):
-            raise HTTPException(status_code=403, detail="Invalid upload authorization")
-        return
-    if request.app.state.settings.host in {"127.0.0.1", "localhost", "::1"}:
-        return
-    raise HTTPException(
-        status_code=503, detail="Imports are disabled when non-local without BC_UPLOAD_TOKEN"
-    )
+    authorize_local_or_token(request, supplied)
 
 
 def _publish(context: DemoContext, result: dict[str, Any]) -> dict[str, Any]:

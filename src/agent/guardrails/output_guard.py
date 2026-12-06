@@ -116,6 +116,36 @@ def check_numerical_grounding(
     }
 
 
+# Phrases that claim an action was carried out. Used only when the turn produced an approval
+# request, where any such claim is false: nothing runs until a human approves it.
+_COMPLETION_CLAIMS = (
+    re.compile(
+        r"\b(?:order|purchase order|PO|request|action)\b[^.\n]{0,40}?\b(?:has been|have been|"
+        r"was|were|is now)\s+(?:placed|sent|issued|executed|completed|fulfilled|approved)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bI(?:'ve| have)?\s+(?:placed|sent|issued|executed|completed)\b[^.\n]{0,30}"
+        r"\b(?:order|purchase order|PO)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"已(?:经)?(?:下单|完成采购|执行|发送给供应商|批准|生效)"),
+)
+
+
+def check_approval_honesty(reply: str, evidence: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """When the turn only *requested* approval, the reply must not say the action happened."""
+
+    if not any(item.get("status") == "pending_approval" for item in evidence):
+        return None
+    claims = [m.group(0) for pattern in _COMPLETION_CLAIMS for m in pattern.finditer(reply)]
+    return {
+        "name": "approval_honesty",
+        "status": "warning" if claims else "passed",
+        "completion_claims": claims[:5],
+    }
+
+
 # Overall status is the most severe check: blocked > warning > passed > not_evaluated.
 # "flagged" (indirect prompt injection seen in tool data) counts as a warning.
 _SEVERITY = {"not_evaluated": 0, "passed": 1, "warning": 2, "flagged": 2, "blocked": 3}
@@ -157,6 +187,9 @@ def finalize_guardrails(
     grounding = check_numerical_grounding(reply, evidence)
     if grounding["status"] != "not_evaluated":
         checks.append(grounding)
+    honesty = check_approval_honesty(reply, evidence)
+    if honesty is not None:
+        checks.append(honesty)
 
     severity = max((_SEVERITY.get(str(c.get("status")), 0) for c in checks), default=0)
     result: dict[str, Any] = {

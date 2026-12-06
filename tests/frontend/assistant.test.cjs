@@ -369,3 +369,89 @@ test("grounding warning is visible and lists the ungrounded numbers", async () =
   const added = log.children.slice(before);
   assert.ok(!added.some((child) => String(child.className).includes("guardrail-notice")));
 });
+
+test("approval_required renders a card whose decision is posted once and shown", async () => {
+  const encoder = new TextEncoder();
+  const approval = {
+    type: "approval_required",
+    approval_id: "ap-1",
+    tool_name: "propose_purchase_order",
+    summary: "Purchase 120 x TI-M823 from Sport Fan Co.",
+    risk_notes: ["Amount is above half of the per-order limit."],
+    arguments: { sku: "TI-M823", quantity: 120 },
+    expires_at: "2026-12-07T09:00:00+00:00",
+  };
+  const frames = [
+    { type: "tool_start", round: 1, call_id: "c1", tool_name: "propose_purchase_order", arguments: {} },
+    { type: "tool_result", round: 1, call_id: "c1", tool_name: "propose_purchase_order", status: "pending_approval" },
+    approval,
+    { type: "token", round: 2, delta: "Submitted for approval; not executed." },
+    {
+      type: "done",
+      payload: {
+        reply: "Submitted for approval; not executed.",
+        status: "completed",
+        conversation_id: "conv-a",
+        agent_run_id: "run-a",
+        evidence: [],
+        approvals: [{ approval_id: "ap-1", status: "pending", summary: approval.summary }],
+      },
+    },
+  ];
+  const posts = [];
+  let idx = 0;
+  const app = harness(async (url, options) => {
+    if (url.startsWith("/api/v1/approvals/")) {
+      posts.push({ url, body: JSON.parse(options.body) });
+      return {
+        ok: true,
+        json: async () => ({
+          approval: { approval_id: "ap-1", status: "executed" },
+          already_decided: false,
+          snapshot_changed: false,
+          execution: { status: "ok" },
+        }),
+      };
+    }
+    return {
+      ok: true,
+      headers: { get: () => "text/event-stream" },
+      body: {
+        getReader() {
+          return {
+            async read() {
+              if (idx >= frames.length) return { done: true, value: undefined };
+              const chunk = `event: ${frames[idx].type}\ndata: ${JSON.stringify(frames[idx])}\n\n`;
+              idx += 1;
+              return { done: false, value: encoder.encode(chunk) };
+            },
+          };
+        },
+      },
+    };
+  });
+  app.get("chat-input").value = "Reorder TI-M823";
+  await app.send();
+
+  const cards = app.get("chat-log").children.filter((c) => c.className === "approval-card");
+  assert.equal(cards.length, 1, "one card, not duplicated by the final payload");
+  const card = cards[0];
+  assert.match(card.textContent, /Purchase 120 x TI-M823/);
+  assert.match(card.textContent, /not authenticated, local demo/);
+  assert.match(card.textContent, /above half of the per-order limit/);
+
+  const [nameInput] = collectByTag(card, "input");
+  const [reasonInput] = collectByTag(card, "textarea");
+  const approveBtn = collectByTag(card, "button").find((b) => b.textContent === "Approve");
+  await approveBtn.listeners.click();
+  assert.equal(posts.length, 0, "name and reason are required");
+
+  nameInput.value = "Ops lead";
+  reasonInput.value = "Stock-out risk";
+  await approveBtn.listeners.click();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, "/api/v1/approvals/ap-1/decision");
+  assert.deepEqual(posts[0].body, { decision: "approve", reason: "Stock-out risk", decided_by: "Ops lead" });
+  assert.match(card.textContent, /Status: executed/);
+  assert.ok(collectByTag(card, "a").some((a) => a.href.includes("purchase-order-drafts.csv?approval_id=ap-1")));
+});

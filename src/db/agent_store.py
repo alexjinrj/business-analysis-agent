@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from hashlib import sha256
+from threading import Lock
 from typing import Any
 from uuid import uuid4
 
@@ -13,8 +14,14 @@ from sqlalchemy.orm import Session
 
 from agent.state import EvidenceDigest, TurnRecord
 from agent.tools.contracts import RuntimeToolResult, ToolExecutionContext
+from db.audit_chain import GENESIS_HASH, compute_row_hash
 from db.tables.agent import AgentRunRow, ToolCallAuditRow
+from db.tables.approvals import ApprovalRequestRow
 from db.tables.simulation import SimulationRunRow, SimulationSessionRow
+
+# Serializes audit appends in this process so the hash chain cannot fork. Across processes
+# the unique index on ``seq`` makes a racing writer fail instead of forking the chain.
+_AUDIT_CHAIN_LOCK = Lock()
 
 
 class AgentStore:
@@ -55,6 +62,23 @@ class AgentStore:
                 .limit(max(limit * 2, 12))
             ).all()
 
+            approval_ids = [
+                str(digest.get("approval_id"))
+                for row in rows
+                for digest in (row.payload or {}).get("evidence_digests") or []
+                if isinstance(digest, dict) and digest.get("approval_id")
+            ]
+            approval_status: dict[str, str] = {}
+            if approval_ids:
+                approval_status = {
+                    str(found.id): str(found.status)
+                    for found in db.execute(
+                        select(ApprovalRequestRow.id, ApprovalRequestRow.status).where(
+                            ApprovalRequestRow.id.in_(approval_ids)
+                        )
+                    )
+                }
+
             turns: list[TurnRecord] = []
             for row in reversed(rows):
                 payload = row.payload or {}
@@ -65,6 +89,12 @@ class AgentStore:
                     EvidenceDigest.model_validate(item)
                     for item in raw_digests
                     if isinstance(item, dict)
+                ]
+                digests = [
+                    d.model_copy(update={"approval_status": approval_status[d.approval_id]})
+                    if d.approval_id in approval_status
+                    else d
+                    for d in digests
                 ]
                 turns.append(
                     TurnRecord(
@@ -109,23 +139,35 @@ class AgentStore:
         def digest(value: Any) -> str:
             return sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
-        with Session(self.engine) as db, db.begin():
+        values: dict[str, Any] = {
+            "id": str(uuid4()),
+            "tool_call_id": result.tool_call_id[:120],
+            "channel": ctx.channel,
+            "conversation_id": ctx.conversation_id,
+            "agent_case_id": ctx.agent_run_id,
+            "tool_name": result.tool_name[:80],
+            "argument_hash": digest(arguments),
+            "result_reference": result.reference_id,
+            "result_hash": digest(result.model_dump(mode="json", exclude={"audit_integrity"})),
+            "status": result.status,
+            "error_code": result.error_code,
+            "duration_ms": duration,
+            "created_at": datetime.now(UTC).replace(tzinfo=None),  # naive UTC, as stored
+            "approval_id": result.approval_id,
+        }
+        with _AUDIT_CHAIN_LOCK, Session(self.engine) as db, db.begin():
+            last = db.execute(
+                select(ToolCallAuditRow.seq, ToolCallAuditRow.row_hash)
+                .where(ToolCallAuditRow.seq.is_not(None))
+                .order_by(ToolCallAuditRow.seq.desc())
+                .limit(1)
+            ).first()
+            values["seq"] = (last.seq or 0) + 1 if last else 1
+            prev_hash = str(last.row_hash) if last else GENESIS_HASH
             db.add(
                 ToolCallAuditRow(
-                    id=str(uuid4()),
-                    tool_call_id=result.tool_call_id[:120],
-                    channel=ctx.channel,
-                    conversation_id=ctx.conversation_id,
-                    agent_case_id=ctx.agent_run_id,
-                    tool_name=result.tool_name[:80],
-                    argument_hash=digest(arguments),
-                    result_reference=result.reference_id,
-                    result_hash=digest(
-                        result.model_dump(mode="json", exclude={"audit_integrity"})
-                    ),
-                    status=result.status,
-                    error_code=result.error_code,
-                    duration_ms=duration,
-                    created_at=datetime.now(UTC),
+                    **values,
+                    prev_hash=prev_hash,
+                    row_hash=compute_row_hash(prev_hash, values),
                 )
             )

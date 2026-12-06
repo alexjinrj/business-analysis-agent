@@ -15,6 +15,7 @@ def summarize_run(run: dict[str, Any], *, elapsed_ms: int | None = None) -> dict
     rounds = max((int(event.get("round", 0)) for event in events), default=0)
     tool_counts = Counter(str(item.get("tool_name") or "") for item in evidence)
     error_count = sum(1 for item in evidence if item.get("status") == "error")
+    approval_count = sum(1 for item in evidence if item.get("status") == "pending_approval")
 
     total_tokens = 0
     fallback_used = False
@@ -33,6 +34,7 @@ def summarize_run(run: dict[str, Any], *, elapsed_ms: int | None = None) -> dict
         "rounds_with_tools": rounds,
         "tool_call_count": len(evidence),
         "tool_error_count": error_count,
+        "approval_request_count": approval_count,
         "tools_used": dict(sorted(tool_counts.items())),
         "active_skills": list(run.get("active_skills", [])),
         "model_round_count": len(model_usage),

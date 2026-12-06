@@ -3,6 +3,7 @@
 from agent.guardrails.input_guard import ALLOWED_AGENT_ACCESS, RuntimeLimits, assess_input
 from agent.guardrails.observability import summarize_run
 from agent.guardrails.output_guard import (
+    check_approval_honesty,
     check_numerical_grounding,
     finalize_guardrails,
     verify_tool_evidence,
@@ -13,6 +14,7 @@ __all__ = [
     "ALLOWED_AGENT_ACCESS",
     "RuntimeLimits",
     "assess_input",
+    "check_approval_honesty",
     "check_numerical_grounding",
     "finalize_guardrails",
     "guard_tool_payload",

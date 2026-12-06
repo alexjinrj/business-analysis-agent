@@ -6,7 +6,9 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-ALLOWED_AGENT_ACCESS: frozenset[str] = frozenset({"read", "simulate"})
+# act is allowed, but only as an approval request: the executor never runs an act handler
+# for a model call, only after a human approves it (ToolExecutor.execute_approved).
+ALLOWED_AGENT_ACCESS: frozenset[str] = frozenset({"read", "simulate", "act"})
 
 
 @dataclass(frozen=True)

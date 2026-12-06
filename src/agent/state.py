@@ -13,10 +13,14 @@ class EvidenceDigest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tool_name: str
-    status: Literal["ok", "error"]
+    status: Literal["ok", "error", "pending_approval"]
     reference_ids: dict[str, str] = Field(default_factory=dict)
     metrics: dict[str, str] = Field(default_factory=dict)
     summary: str = Field(default="", max_length=300)
+    # For approval requests: refreshed from the approval store when the turn is recalled,
+    # so the next turn sees "approved"/"executed"/"rejected", not the original "pending".
+    approval_id: str | None = None
+    approval_status: str | None = None
 
 
 class TurnRecord(BaseModel):
@@ -48,6 +52,7 @@ class AgentTurnState(TypedDict, total=False):
     status: Literal["running", "blocked", "disabled", "cancelled", "completed", "failed"]
     reply: str
     active_skills: list[str]
+    approval_pending: bool
     messages: list[dict[str, Any]]
     tool_definitions: list[dict[str, Any]]
     pending_tool_calls: list[dict[str, Any]]

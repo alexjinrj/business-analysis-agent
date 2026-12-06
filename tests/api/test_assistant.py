@@ -47,9 +47,12 @@ def test_assistant_carries_context_ids_and_status(client: TestClient) -> None:
         "diagnose_bottleneck",
         "inspect_snapshot",
         "list_simulation_levers",
+        "propose_purchase_order",
         "query_snapshot_records",
         "run_what_if_simulation",
     }
+    approval_tools = [t for t in status["tools"] if t["requires_approval"]]
+    assert [(t["name"], t["access"]) for t in approval_tools] == [("propose_purchase_order", "act")]
 
 
 def test_assistant_rejects_empty_message_and_blocks_injection(client: TestClient) -> None:

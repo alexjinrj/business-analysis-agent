@@ -3389,6 +3389,183 @@ function renderGuardrailNotice(reply) {
   return box;
 }
 
+// ---- Human approval -----------------------------------------------------------
+
+const APPROVAL_STATUS_TONES = {
+  pending: "tone-warn",
+  approved: "tone-info",
+  executed: "tone-good",
+  rejected: "tone-neutral",
+  expired: "tone-neutral",
+  failed: "tone-bad",
+};
+const UNVERIFIED_IDENTITY_LABEL = "Your name (not authenticated, local demo)";
+
+function approvalWriteHeaders() {
+  const token = document.getElementById("approval-token")?.value?.trim()
+    || document.getElementById("data-upload-token")?.value?.trim();
+  return token ? { "X-Upload-Token": token } : {};
+}
+
+async function decideApproval(approvalId, decision, reason, decidedBy) {
+  return api(`/api/v1/approvals/${encodeURIComponent(approvalId)}/decision`, {
+    method: "POST",
+    headers: approvalWriteHeaders(),
+    body: JSON.stringify({ decision, reason, decided_by: decidedBy }),
+  });
+}
+
+function describeApprovalOutcome(outcome) {
+  const approval = outcome.approval || {};
+  const parts = [`Status: ${approval.status}`];
+  if (outcome.already_decided) parts.push("already decided earlier; nothing was re-run");
+  if (approval.status === "executed") parts.push("purchase-order draft saved (not sent to the supplier)");
+  if (approval.status === "failed") {
+    const err = outcome.execution?.error_code || approval.result?.error_code;
+    parts.push(`not executed${err ? ` (${err})` : ""}`);
+  }
+  return parts.join(" · ");
+}
+
+/**
+ * Approval card: what the agent proposed, its arguments and risk notes, and approve/reject
+ * controls. The decision is final; the card then shows the outcome.
+ */
+/** Merge an approval summary with the full request data recorded in the run's evidence. */
+function approvalFromEvidence(reply, approval) {
+  const item = (reply.evidence || []).find((e) => e.approval_id === approval.approval_id);
+  return { ...(item?.data || {}), ...approval };
+}
+
+function renderApprovalCard(approval) {
+  const approvalId = approval.approval_id;
+  const card = el("section", "approval-card");
+  card.dataset.approvalId = approvalId || "";
+  const head = el("div", "approval-card-head");
+  head.appendChild(el("strong", null, "Approval required"));
+  const status = approval.status || "pending";
+  const pill = el("span", `status-pill ${APPROVAL_STATUS_TONES[status] || "tone-neutral"}`, humanize(status));
+  head.appendChild(pill);
+  card.appendChild(head);
+  card.appendChild(el("p", "approval-summary", approval.summary || humanize(approval.tool_name || "action")));
+
+  const args = approval.arguments || {};
+  if (Object.keys(args).length) {
+    const list = el("dl", "approval-args");
+    for (const [key, value] of Object.entries(args)) {
+      if (value === null || value === undefined || value === "") continue;
+      list.appendChild(el("dt", null, humanize(key)));
+      list.appendChild(el("dd", "mono", typeof value === "object" ? JSON.stringify(value) : String(value)));
+    }
+    card.appendChild(list);
+  }
+  const risks = Array.isArray(approval.risk_notes) ? approval.risk_notes : [];
+  if (risks.length) {
+    const riskList = el("ul", "approval-risks");
+    risks.forEach((note) => riskList.appendChild(el("li", null, note)));
+    card.appendChild(riskList);
+  }
+  if (approval.expires_at) {
+    card.appendChild(el("p", "muted approval-expiry", `Expires ${new Date(approval.expires_at).toLocaleString()}`));
+  }
+  const result = el("p", "approval-result", "");
+  card.appendChild(result);
+  if (status !== "pending") {
+    result.textContent = describeApprovalOutcome({ approval });
+    return card;
+  }
+
+  const form = el("div", "approval-form");
+  const nameLabel = el("label", null);
+  nameLabel.appendChild(el("span", null, UNVERIFIED_IDENTITY_LABEL));
+  const nameInput = el("input");
+  nameInput.type = "text";
+  nameInput.maxLength = 120;
+  nameLabel.appendChild(nameInput);
+  const reasonLabel = el("label", null);
+  reasonLabel.appendChild(el("span", null, "Reason"));
+  const reasonInput = el("textarea");
+  reasonInput.rows = 2;
+  reasonInput.maxLength = 1000;
+  reasonLabel.appendChild(reasonInput);
+  form.appendChild(nameLabel);
+  form.appendChild(reasonLabel);
+
+  const actions = el("div", "approval-actions");
+  const approveBtn = el("button", "approval-approve", "Approve");
+  const rejectBtn = el("button", "approval-reject secondary-button-dark", "Reject");
+  approveBtn.type = "button";
+  rejectBtn.type = "button";
+  actions.appendChild(approveBtn);
+  actions.appendChild(rejectBtn);
+  form.appendChild(actions);
+  card.appendChild(form);
+
+  const submit = async (decision) => {
+    const decidedBy = String(nameInput.value || "").trim();
+    const reason = String(reasonInput.value || "").trim();
+    if (!decidedBy || !reason) {
+      result.textContent = "Enter your name and a reason first.";
+      return;
+    }
+    approveBtn.disabled = true;
+    rejectBtn.disabled = true;
+    try {
+      const outcome = await decideApproval(approvalId, decision, reason, decidedBy);
+      const finalStatus = outcome.approval?.status || "pending";
+      pill.textContent = humanize(finalStatus);
+      pill.className = `status-pill ${APPROVAL_STATUS_TONES[finalStatus] || "tone-neutral"}`;
+      result.textContent = describeApprovalOutcome(outcome);
+      if (outcome.snapshot_changed) {
+        card.appendChild(el("p", "approval-snapshot-note", "The data changed since this was proposed; it was re-checked against the current snapshot."));
+      }
+      if (finalStatus === "executed") {
+        const link = el("a", "evidence-link-btn", "Export draft CSV");
+        link.href = `/api/v1/purchase-order-drafts.csv?approval_id=${encodeURIComponent(approvalId)}`;
+        card.appendChild(link);
+      }
+      form.hidden = true;
+    } catch (error) {
+      result.textContent = `Decision failed: ${error.message}`;
+      approveBtn.disabled = false;
+      rejectBtn.disabled = false;
+    }
+  };
+  approveBtn.addEventListener("click", () => submit("approve"));
+  rejectBtn.addEventListener("click", () => submit("reject"));
+  return card;
+}
+
+async function loadApprovals() {
+  const pendingBox = document.getElementById("approvals-pending");
+  const decidedBody = document.getElementById("approvals-decided-body");
+  if (!pendingBox || !decidedBody) return;
+  const payload = await api("/api/v1/approvals");
+  const approvals = payload.approvals || [];
+  const pending = approvals.filter((a) => a.status === "pending");
+  pendingBox.innerHTML = "";
+  if (!pending.length) pendingBox.appendChild(el("p", "muted", "No requests are waiting for a decision."));
+  pending.forEach((a) => pendingBox.appendChild(renderApprovalCard(a)));
+  decidedBody.innerHTML = "";
+  approvals.filter((a) => a.status !== "pending").forEach((a) => {
+    const row = el("tr");
+    row.appendChild(el("td", null, a.summary || a.tool_name));
+    const statusCell = el("td");
+    statusCell.appendChild(el("span", `status-pill ${APPROVAL_STATUS_TONES[a.status] || "tone-neutral"}`, humanize(a.status)));
+    row.appendChild(statusCell);
+    row.appendChild(el("td", null, a.decided_by_claimed ? `${a.decided_by_claimed} (unverified)` : "—"));
+    row.appendChild(el("td", null, a.decision_reason || "—"));
+    const linkCell = el("td");
+    const runLink = el("a", null, "Agent run ↗");
+    runLink.href = a.agent_run_url;
+    runLink.target = "_blank";
+    runLink.rel = "noopener noreferrer";
+    linkCell.appendChild(runLink);
+    row.appendChild(linkCell);
+    decidedBody.appendChild(row);
+  });
+}
+
 function fillAssistantPrompt(prompt) {
   const input = document.getElementById("chat-input");
   input.value = prompt;
@@ -3515,6 +3692,7 @@ async function sendChat(event) {
   let activityBox = null;
   let liveMessage = null;
   let streamedText = "";
+  const shownApprovals = new Set();
 
   try {
     // Step 1: Request SSE stream from /api/assistant/stream (fallback cleanly if non-SSE JSON).
@@ -3549,6 +3727,7 @@ async function sendChat(event) {
       if (Array.isArray(reply.evidence) && reply.evidence.length) {
         log.appendChild(renderEvidencePanel(reply));
       }
+      (reply.approvals || []).forEach((a) => log.appendChild(renderApprovalCard(approvalFromEvidence(reply, a))));
       const fallbackNotice = renderGuardrailNotice(reply);
       if (fallbackNotice) log.appendChild(fallbackNotice);
       return;
@@ -3592,6 +3771,10 @@ async function sendChat(event) {
           liveMessage.dataset.rawText = streamedText;
           renderMarkdownInto(liveMessage, streamedText);
           convBox?.scrollTo?.({ top: log.scrollHeight, behavior: "smooth" });
+        } else if (ev.type === "approval_required") {
+          const card = renderApprovalCard({ ...ev, status: "pending" });
+          log.insertBefore ? log.insertBefore(card, liveMessage) : log.appendChild(card);
+          shownApprovals.add(ev.approval_id);
         } else if (ev.type === "done") {
           finalPayload = ev.payload;
         } else if (ev.type === "error") {
@@ -3620,6 +3803,9 @@ async function sendChat(event) {
     if (Array.isArray(finalPayload.evidence) && finalPayload.evidence.length) {
       log.appendChild(renderEvidencePanel(finalPayload));
     }
+    (finalPayload.approvals || [])
+      .filter((a) => !shownApprovals.has(a.approval_id))
+      .forEach((a) => log.appendChild(renderApprovalCard(approvalFromEvidence(finalPayload, a))));
     const notice = renderGuardrailNotice(finalPayload);
     if (notice) log.appendChild(notice);
     convBox?.scrollTo?.({ top: log.scrollHeight, behavior: "smooth" });
@@ -3720,12 +3906,18 @@ const FUNCTION_PAGES = {
     title: "AI Insights",
     description: "Stream grounded answers, live tool calls, and clickable evidence references.",
   },
+  approvals: {
+    eyebrow: "HUMAN IN THE LOOP",
+    title: "Approvals",
+    description: "Actions the AI proposed. Nothing runs until a person approves it; approved purchase orders become exportable drafts.",
+  },
 };
 
 const OUTER_PAGE = {
   overview: "overview",
   operations: "operations",
   assistant: "assistant",
+  approvals: "approvals",
 };
 
 function showFunctionPage(pageId, updateHash = true) {
@@ -3763,6 +3955,8 @@ function showFunctionPage(pageId, updateHash = true) {
     fitCanvasView();
   } else if (resolvedId === "overview") {
     renderBiCharts();
+  } else if (resolvedId === "approvals") {
+    runAction("Loading approval requests…", loadApprovals);
   }
   document.querySelector(".app-main")?.scrollTo?.({ top: 0, behavior: "smooth" });
 }
@@ -3896,6 +4090,9 @@ function init() {
   });
 
   window.addEventListener?.("resize", fitCanvasView);
+  document.getElementById("approvals-refresh-btn")?.addEventListener("click", () =>
+    runAction("Loading approval requests…", loadApprovals)
+  );
   document.getElementById("assistant-verify-btn")?.addEventListener("click", () =>
     refreshAssistantStatus(true)
   );

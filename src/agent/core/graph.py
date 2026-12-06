@@ -47,6 +47,7 @@ from agent.tools.contracts import ToolExecutionContext
 from agent.tools.executor import ToolExecutor
 
 EventSink = Callable[[dict[str, Any]], None]
+_ACT = frozenset({"act"})
 _EVENT_SINK: ContextVar[EventSink | None] = ContextVar("agent_event_sink", default=None)
 _CANCEL_EVENT: ContextVar[Event | None] = ContextVar("agent_cancel_event", default=None)
 
@@ -139,6 +140,19 @@ def extract_run_payload(state: dict[str, Any] | AgentTurnState) -> dict[str, Any
         "security_events": list(state.get("security_events", [])),
         "channel": state.get("channel", "api"),
     }
+    approvals = [
+        {
+            "approval_id": item.get("approval_id"),
+            "tool_name": item.get("tool_name"),
+            "status": "pending",
+            "summary": (item.get("data") or {}).get("summary"),
+            "expires_at": (item.get("data") or {}).get("expires_at"),
+        }
+        for item in payload["evidence"]
+        if item.get("status") == "pending_approval"
+    ]
+    if approvals:
+        payload["approvals"] = approvals
     for optional in ("guardrails", "observability"):
         if state.get(optional) is not None:
             payload[optional] = state[optional]
@@ -320,10 +334,14 @@ def build_agent_graph(deps: GraphDependencies) -> Any:
                 or monotonic() >= float(state.get("deadline_monotonic", 0.0))
             )
             # Tools visible this round depend on which skills the model has activated so far.
+            # Once an action awaits approval, no further act tools are offered this turn.
+            exclude = _ACT if state.get("approval_pending") else frozenset()
             tools = (
                 []
                 if out_of_budget
-                else deps.executor.registry.openai_tool_schemas(state.get("active_skills", []))
+                else deps.executor.registry.openai_tool_schemas(
+                    state.get("active_skills", []), exclude_access=exclude
+                )
             )
             assistant = invoke(tools, wrap_up=out_of_budget)
             calls = assistant.get("tool_calls") or []
@@ -380,10 +398,12 @@ def build_agent_graph(deps: GraphDependencies) -> Any:
                 ),
                 active_skills=active_skills,
                 cancel_event=_CANCEL_EVENT.get(),
+                blocked_access=_ACT if state.get("approval_pending") else frozenset(),
             )
         except Exception as exc:
             return _halt(exc, **progress)
 
+        approval_pending = bool(state.get("approval_pending"))
         outputs: list[dict[str, Any]] = []
         for result, arguments, spec in batch:
             activated = result.data.get("activated_skill") if result.status == "ok" else None
@@ -399,6 +419,17 @@ def build_agent_graph(deps: GraphDependencies) -> Any:
                 state_type=result.state_type,
                 error_message=result.error_message,
             )
+            if result.status == "pending_approval":
+                approval_pending = True
+                _emit(
+                    "approval_required",
+                    approval_id=result.approval_id,
+                    tool_name=result.tool_name,
+                    summary=result.data.get("summary"),
+                    risk_notes=result.data.get("risk_notes", []),
+                    arguments=result.data.get("arguments", {}),
+                    expires_at=result.data.get("expires_at"),
+                )
             if result.audit_integrity == "degraded":
                 security_events.append(
                     {
@@ -427,6 +458,7 @@ def build_agent_graph(deps: GraphDependencies) -> Any:
                     "result": result_dict,
                 }
             )
+        progress["approval_pending"] = approval_pending
         save(state, **progress)  # once per round, not once per tool
         return progress | {"last_tool_outputs": outputs, "pending_tool_calls": []}
 

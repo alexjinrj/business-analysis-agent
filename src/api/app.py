@@ -33,9 +33,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from api.runtime import build_runtime
+        from db.approval_store import ApprovalStore
 
         app.state.context = DemoContext.bootstrap(resolved)
         app.state.runtime = build_runtime(app.state.context)
+        app.state.approvals = ApprovalStore(app.state.context.engine)
 
         # Optional cold-start LLM connectivity probe (non-blocking; logs connected/fallback/error).
         if (
