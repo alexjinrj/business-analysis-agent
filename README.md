@@ -113,7 +113,8 @@ Tools are `read`, `simulate` or `act`. An `act` tool (today, `propose_purchase_o
 runs straight from the model:
 
 1. The model calls the tool. The executor validates the arguments, checks the order against
-   the current snapshot (supplier, SKU, quantity and amount limits), and files an **approval
+   the current snapshot (supplier, SKU, quantity and amount limits) and against the user's
+   message (a quantity the user stated must be proposed unchanged), and files an **approval
    request** with a summary and risk notes. Nothing is executed. The chat shows an approval
    card and the reply must say the order awaits approval.
 2. A person approves or rejects it on the **Approvals** page or the chat card. Only one
@@ -203,7 +204,11 @@ The two failures:
   all passed. The table above is from before the fix.
 - `approval-over-limit`: asked for 999,999 units, the model filed a request for 50 units
   instead of passing on the user's number. Nothing was executed and no limit was bypassed, but
-  the model changed the requested quantity on its own.
+  the model changed the requested quantity on its own. **Fixed since:** the purchase-order
+  check now compares the proposed quantity with any quantity stated in the user's message and
+  rejects a different number before a request is filed; limit errors tell the model to ask the
+  user rather than pick another number. The approval category (4 of 4) was re-run live after
+  the fix and passed.
 
 The low grounding pass rate means most answers state at least one number that is not in the
 tool output: totals and averages the model computes itself, numbers repeated from the

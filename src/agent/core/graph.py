@@ -398,6 +398,7 @@ def build_agent_graph(deps: GraphDependencies) -> Any:
                     agent_run_id=state["agent_run_id"],
                     conversation_id=state["conversation_id"],
                     channel=state.get("channel", "api"),
+                    user_request=state["user_message"],
                 ),
                 active_skills=active_skills,
                 cancel_event=_CANCEL_EVENT.get(),

@@ -28,6 +28,9 @@ class ToolExecutionContext(BaseModel):
     channel: Channel = "api"
     # Set only when an approved act call is executed (ToolExecutor.execute_approved).
     approval_id: str | None = None
+    # The user's message for this turn, when a person asked (web/api chat). act-tool previews
+    # use it to check the call matches what was asked. Never written to the audit log.
+    user_request: str | None = None
 
 
 class RuntimeToolResult(BaseModel):

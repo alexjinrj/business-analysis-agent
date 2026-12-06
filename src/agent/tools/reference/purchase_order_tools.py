@@ -9,6 +9,7 @@ the ``purchase_orders.csv`` import format.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -62,6 +63,34 @@ class ProposePurchaseOrderInput(BaseModel):
     )
 
 
+# Explicit quantities in the user's own words: "40 units", "120 pcs", "10 of", "quantity 50",
+# "40 件", "订 50". Numbers inside codes (WB-H098) and measures ("30 oz") do not count.
+_QUANTITY_PATTERNS = (
+    re.compile(
+        r"(?<![\w.,-])(\d[\d,]*)\s*(?:units?|pcs|pieces|items|of\b|"
+        r"件|个|台|张|套|箱|只|把|支|瓶|盒|条|份)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:quantity|qty|数量)\s*(?:of|is|为|是|[:：=])?\s*(\d[\d,]*)", re.IGNORECASE),
+    re.compile(r"(?:订购?|采购|下单|补货?|买|进货?)\s*(\d[\d,]*)"),
+)
+_DO_NOT_SUBSTITUTE = (
+    "Do not pick a different quantity yourself: tell the user and ask how many to order."
+)
+
+
+def requested_quantities(text: str | None) -> set[int]:
+    """Quantities the user stated explicitly; empty when they left the quantity open."""
+
+    found: set[int] = set()
+    for pattern in _QUANTITY_PATTERNS:
+        for match in pattern.finditer(text or ""):
+            digits = match.group(1).replace(",", "")
+            if digits.isdigit():
+                found.add(int(digits))
+    return found
+
+
 @dataclass(frozen=True)
 class _Plan:
     supplier_number: str
@@ -95,9 +124,17 @@ def make_purchase_order_tools(
             raise ValueError(
                 f"Supplier {inp.supplier_number!r} does not exist in the current snapshot."
             )
+        asked = requested_quantities(ctx.user_request)
+        if asked and inp.quantity not in asked:
+            raise ValueError(
+                f"The user asked for {', '.join(map(str, sorted(asked)))} units, not "
+                f"{inp.quantity}. Propose exactly the quantity the user stated. "
+                f"{_DO_NOT_SUBSTITUTE}"
+            )
         if not bounds.min_quantity <= inp.quantity <= bounds.max_quantity:
             raise ValueError(
-                f"Quantity must be between {bounds.min_quantity} and {bounds.max_quantity}."
+                f"Quantity must be between {bounds.min_quantity} and {bounds.max_quantity}; "
+                f"no request was filed. {_DO_NOT_SUBSTITUTE}"
             )
 
         history = [r for r in tables["purchase_orders"] if r["sku"] == inp.sku]
@@ -110,7 +147,8 @@ def make_purchase_order_tools(
         amount = (unit_cost * inp.quantity).quantize(Decimal("0.01"))
         if amount > bounds.max_amount:
             raise ValueError(
-                f"Estimated amount {amount} exceeds the per-order limit of {bounds.max_amount}."
+                f"Estimated amount {amount} exceeds the per-order limit of {bounds.max_amount}; "
+                f"no request was filed. {_DO_NOT_SUBSTITUTE}"
             )
 
         notes: list[str] = []
@@ -187,7 +225,9 @@ def make_purchase_order_tools(
             "APPROVAL. Nothing is ordered: the call only creates an approval request and returns "
             "status 'pending_approval'. Use after diagnose_bottleneck or inventory data show a "
             "stock shortage. Propose at most one order per turn, then tell the user it awaits "
-            "approval."
+            "approval. Quantity: use exactly the number the user asked for; choose one only if "
+            "the user did not give one, and say why. If the call is rejected (limits, unknown "
+            "SKU), report that to the user instead of retrying with other values."
         ),
         input_model=ProposePurchaseOrderInput,
         access="act",
