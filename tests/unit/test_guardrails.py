@@ -96,3 +96,19 @@ def test_stage3_pre_generation_verifier_and_numerical_grounding() -> None:
     )
     assert warn_check["status"] == "warning"
     assert "9999" in warn_check["ungrounded_numbers"]
+
+
+def test_numbers_inside_short_evidence_labels_are_grounded() -> None:
+    evidence = [
+        {"status": "ok", "data": {"rows": [{"name": "Water Bottle - 30 oz.", "pending": 39}]}},
+    ]
+    reply = "Water Bottle 30 oz. has 39 units of pending demand."
+    assert check_numerical_grounding(reply, evidence)["status"] == "passed"
+
+
+def test_numbers_inside_long_prose_do_not_ground_a_reply() -> None:
+    playbook = "Step 7 of the playbook. " + "Read the data carefully before answering. " * 5
+    evidence = [{"status": "ok", "data": {"playbook": playbook, "orders": 12}}]
+    result = check_numerical_grounding("There are 12 orders and 7 are late.", evidence)
+    assert result["status"] == "warning"
+    assert result["ungrounded_numbers"] == ["7"]

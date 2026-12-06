@@ -10,8 +10,12 @@ covers how a request flows, where each number comes from, and the agent's intern
    - builds `DemoContext` (`api/context.py`): SQLite engine (WAL, `busy_timeout=5000`), schema,
      seeds the demo dataset if the DB is empty, loads the two process YAMLs, and publishes the
      first `DataSnapshot`;
-   - builds one `AgentRuntime` (`api/runtime.py`): registry with `activate_skill` + 4 tools,
-     `ToolExecutor` wired to `db/agent_store.AgentStore` for scope checks and audit, LLM client from env;
+   - builds one `AgentRuntime` (`api/runtime.py`): `build_registry` (`activate_skill`, the
+     snapshot, simulation and purchase-order tools, `web_search` when configured) and
+     `build_executor` (the one `ToolExecutor`, wired to `db/agent_store.AgentStore` for scope
+     checks and audit and to `db/approval_store.ApprovalStore` for approval requests), plus the
+     LLM client from env;
+   - keeps an `ApprovalStore` on `app.state.approvals` for the approvals API;
    - optionally probes the LLM `/models` endpoint;
    - on shutdown, closes the LLM HTTP clients.
 
@@ -38,7 +42,7 @@ covers how a request flows, where each number comes from, and the agent's intern
 | :--- | :--- | :--- |
 | Business tables (`db/tables/business.py`) | Customers, items, stock, orders… the real state, plus `dataset_imports` (which dataset is loaded, so the label survives a restart) | Dataset import only |
 | Snapshots (`state_snapshots`, `snapshot_records`) | Frozen copies, one per publish; old ones stay readable so an agent run or a simulation session can still point at the data it used | `db/snapshots.SnapshotStore.create_snapshot` |
-| Side records (`db/tables/simulation.py`, `agent.py`) | Simulation sessions/runs/results, agent runs, tool-call audit | Operating Model (What-if), AI runtime |
+| Side records (`db/tables/simulation.py`, `agent.py`, `approvals.py`) | Simulation sessions/runs/results, agent runs, tool-call audit (hash-chained), approval requests, purchase-order drafts | Operating Model (What-if), AI runtime, approval service |
 
 Rules that keep this true:
 
@@ -50,6 +54,8 @@ Rules that keep this true:
   into a mutable `SimulationState` working copy, so the run can change that freely. After the run
   the snapshot is hashed again (`snapshot_fingerprint`), and `actual_state_unchanged` reports
   whether it is still identical.
+- An approved `act` call writes only side records (an approval request's result and a
+  purchase-order draft), through a function injected into the tool, never a database handle.
 - There is no row editing and there are no custom tables. Data changes only by importing a whole
   dataset again; "what if" changes happen only inside a simulation's working copy.
 
@@ -75,7 +81,15 @@ not in the caller.
 | :--- | :--- |
 | `routes/data.py` | `GET /api/overview`, `/api/processes`, `/api/v1/operation-model`, `/api/snapshot`; `GET /api/v1/data/` `tables`, `schemas`, `tables/{id}/template`; `POST /api/v1/data/import` (8 CSV files), `POST /api/v1/data/import/demo` |
 | `routes/simulation.py` | `GET /api/v1/simulation/levers`; `POST /api/sessions`, `GET /api/sessions/{id}`, `POST /api/sessions/{id}/events` (staff, step duration, process parameter, supplier delivery, stock arrival, new order), `/events/preset`, `/fork`, `/run`, `POST /api/compare` |
-| `routes/agent.py` | `POST /api/assistant`, `POST /api/assistant/stream` (SSE), `GET /api/assistant/runs/{id}`, `GET /api/assistant/status` |
+| `routes/agent.py` | `POST /api/assistant`, `POST /api/assistant/stream` (SSE; adds an `approval_required` event), `GET /api/assistant/runs/{id}`, `GET /api/assistant/status` |
+| `routes/approvals.py` | `GET /api/v1/approvals[?status=]`, `GET /api/v1/approvals/{id}` (with `snapshot_changed` and any drafts), `POST /api/v1/approvals/{id}/decision` (localhost or `X-Upload-Token`), `GET /api/v1/purchase-order-drafts`, `GET /api/v1/purchase-order-drafts.csv` |
+
+Run payloads only gain fields: `approvals` on a run, `approval_id`/`approval_status` on
+evidence, and an `audit_integrity` guardrail check.
+
+Other entry points use the same `build_executor`: `uv run app eval` (`src/evals/`,
+`channel="eval"`) and `uv run app mcp` (`api/mcp_server.py`, `channel="mcp"`; see
+[MCP.md](MCP.md)). The web chat records `channel="web"`, the JSON API `"api"`.
 
 ## 5. Agent internals (`src/agent/`)
 
@@ -86,9 +100,11 @@ core/graph.py       the LangGraph loop (diagram in the module docstring)
 core/llm.py         OpenAI-compatible client, fallback client, streaming with stream_reset
 tools/contracts.py  ToolSpec, ToolExecutionContext, RuntimeToolResult
 tools/registry.py   which tools are visible given the active skills
-tools/executor.py   one call → one audited result; error codes the model can act on
-tools/reference/    the business tools: snapshot, diagnosis, simulation, web (the only agent
-                    code that imports domain/db)
+tools/executor.py   one call → one audited result; error codes the model can act on;
+                    approval requests for act tools; execute_approved after a decision
+tools/approvals.py  argument hashing, ApprovalSink protocol, approval TTL
+tools/reference/    the business tools: snapshot, diagnosis, simulation, purchase order, web
+                    (the only agent code that imports domain)
 skills/             SKILL.md files + activate_skill
 guardrails/         input_guard, topic_guard (off-topic: regex + embeddings), tool_guard,
                     output_guard, observability
@@ -112,3 +128,60 @@ partial bubble first.
 
 **Concurrency.** A second request on the same `conversation_id` while one is running gets
 HTTP 409; up to 4 different conversations run in parallel.
+
+## 6. Tool execution and approval
+
+Every tool call, from any channel, goes through `ToolExecutor.execute_one`:
+
+```text
+parse → authorize (registered, skill active, access mode allowed)
+      → validate (pydantic) → scope check (snapshot / session / run IDs)
+      → read / simulate: run the handler            → audit row
+      → act:             preview against snapshot   → audit row (fail closed) → approval request
+```
+
+Access modes are `read`, `simulate` and `act`. The registry refuses an `act` tool without
+`requires_approval` and a `preview`. After an approval request in a turn, the graph removes
+`act` tools from later rounds, so a turn files at most one request. The output guard's
+`approval_honesty` check blocks a reply that claims a pending action already happened.
+
+```text
+                   ┌──────── reject ────────► rejected
+                   │
+  model call ──► pending ── approve ──► approved ──execute_approved──► executed
+                   │                                       └─ fails ─► failed
+                   └──── TTL passes ───────► expired
+```
+
+`ApprovalService.decide` (`api/approval_service.py`) claims the decision with a conditional
+UPDATE (`WHERE status = 'pending' AND expires_at > now`), so exactly one caller wins and a
+repeat returns `already_decided`. It records the decision as an audit row (`approved` or
+`rejected`). On approval, `execute_approved` checks that the stored arguments still hash
+(SHA-256 of canonical JSON) to the approved value (`ARGUMENTS_MISMATCH` otherwise). It then
+re-runs the scope check and the preview against the current snapshot, runs the handler with
+`ctx.approval_id` set, and records the result. Request, decision and execution rows share
+the `approval_id`. If the audit log cannot be written, the act is not executed.
+
+## 7. Audit log
+
+`tool_call_audit` has one row per call. `id` is server-generated; the model's
+`tool_call_id` is only a column, so repeated IDs no longer collide. Each row records
+`channel`, `conversation_id`, `agent_run_id`, `approval_id`, hashes of the arguments and the
+result, status and duration. Argument values are never logged.
+
+Rows form a hash chain. `seq` is a unique, gap-free counter, `prev_hash` is the previous row's
+`row_hash`, and `row_hash` is SHA-256 over the row's fields and `prev_hash`. Writes are
+serialized by a process lock and the unique index on `seq`. `uv run app audit verify`
+recomputes the chain and names the first row that was changed, removed or reordered. Older
+databases are upgraded in place, and their rows are chained in their original order.
+
+If an audit write fails, `read` and `simulate` results are still returned, marked
+`audit_integrity: degraded`. That raises an `audit_write_failed` security event and an
+`audit_integrity` guardrail warning. `act` calls fail closed with `AUDIT_UNAVAILABLE`.
+
+## 8. Guardrail status
+
+`finalize_guardrails` combines the checks by severity:
+`blocked` > `warning` (or `flagged`) > `passed` > `not_evaluated`. Numerical grounding flags
+numbers in the answer that are not in the evidence; it does not block the answer, it sets the
+status to `warning`, and the chat shows a notice.

@@ -10,6 +10,8 @@ from typing import Any
 _DATE_RE = re.compile(r"\b\d{4}-\d{1,2}-\d{1,2}\b|\b(?:19|20)\d{2}\b")
 _LIST_PREFIX_RE = re.compile(r"(?m)^\s*\d+\.\s+")
 _NUM_RE = re.compile(r"(?<![A-Za-z0-9_-])([+-]?\d[\d,]*(?:\.\d+)?)(%?)")
+_EMBEDDED_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
+_MAX_LABEL_CHARS = 120
 
 
 def verify_tool_evidence(
@@ -60,6 +62,10 @@ def _collect_evidence_numbers(value: Any, out: list[Decimal]) -> None:
                 out.append(Decimal(stripped))
             except InvalidOperation:
                 pass
+        elif len(value) <= _MAX_LABEL_CHARS:
+            # Numbers inside short labels count too ("Water Bottle - 30 oz.", "Bin A12").
+            # Long prose (playbooks, web snippets) does not, so it cannot vouch for any number.
+            out.extend(Decimal(num) for num in _EMBEDDED_NUM_RE.findall(value))
     elif isinstance(value, dict):
         for child in value.values():
             _collect_evidence_numbers(child, out)

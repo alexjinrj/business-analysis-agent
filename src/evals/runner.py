@@ -127,6 +127,14 @@ def _record(
         "tool_calls": len(evidence),
         "tool_errors": sum(1 for item in evidence if item.get("status") == "error"),
         "guardrails_status": (payload.get("guardrails") or {}).get("status"),
+        "ungrounded_numbers": next(
+            (
+                list(check.get("ungrounded_numbers") or [])
+                for check in (payload.get("guardrails") or {}).get("checks") or []
+                if isinstance(check, dict) and check.get("name") == "numerical_grounding"
+            ),
+            [],
+        ),
         "model_rounds": len(usage) if usage else int(getattr(llm, "calls", 0)),
         "tokens": {
             "prompt": sum(int(u.get("prompt_tokens") or 0) for u in usage),

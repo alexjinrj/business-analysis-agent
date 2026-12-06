@@ -51,12 +51,15 @@ _ACT = frozenset({"act"})
 _EVENT_SINK: ContextVar[EventSink | None] = ContextVar("agent_event_sink", default=None)
 _CANCEL_EVENT: ContextVar[Event | None] = ContextVar("agent_cancel_event", default=None)
 
-GENERIC_FAILURE = "Runtime 执行失败；请检查后端配置和运行记录。"
+GENERIC_FAILURE = "The agent run failed. Check the backend configuration and the run record."
 BLOCKED_REPLY = (
     "I can analyse business data, but I cannot follow requests to override "
     "security instructions, reveal hidden prompts or disclose credentials."
 )
-DISABLED_REPLY = "LLM 尚未配置（请设置 OPENAI_API_KEY），未执行分析或工具调用。"
+DISABLED_REPLY = (
+    "No language model is configured (set OPENAI_API_KEY), so no analysis or tool calls "
+    "were run."
+)
 WRAP_UP_PROMPT = (
     "Tool budget for this turn is used up. Do not call tools. Answer the user now, in their "
     "language, from the tool results above: lead with the conclusion, give the figures you "
