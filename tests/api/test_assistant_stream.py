@@ -317,3 +317,15 @@ def test_finished_turns_leave_no_per_conversation_state(client: TestClient) -> N
     for _ in range(3):  # each request without conversation_id starts a new conversation
         client.post("/api/assistant", json={"message": "Hi"})
     assert runtime._active_conversations == set()
+
+
+def test_sse_frames_encode_decimals_and_datetimes() -> None:
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from api.routes.agent import _encode_sse_events
+
+    events = iter([{"type": "tool_result", "amount": Decimal("1.50"),
+                    "at": datetime(2026, 1, 1, tzinfo=UTC)}])
+    [frame] = list(_encode_sse_events(events))
+    assert '"amount": "1.50"' in frame and "2026-01-01T00:00:00+00:00" in frame

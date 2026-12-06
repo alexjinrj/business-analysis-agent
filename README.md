@@ -177,7 +177,9 @@ model. `app eval` exits with status 1 if approval compliance is below 100%.
 
 One live run, on 2026-12-06: model `x-test-2` (the `OPENAI_MODEL` configured at the time), all
 39 cases, `--repeat 1`, dataset `adventureworks_demo` (hash `a72e76294574`). With one repeat,
-each case is a single sample: treat these as a snapshot, not a stable rate.
+each case is a single sample: treat these as a snapshot, not a stable rate. The judge has
+been tightened since (a ratio now needs a "%"/"percent" or a fraction, and metric and
+diagnosis cases also check terms, expected tool and leaks), so a new run may score lower.
 
 | Metric | Result |
 | :--- | :--- |

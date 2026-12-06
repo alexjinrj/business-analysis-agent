@@ -15,7 +15,9 @@ from typing import Any
 
 from evals.cases import EvalCase, ExpectedNumber
 
-_NUMBER = re.compile(r"(?<![\w.])([-+]?\d[\d,]*(?:\.\d+)?)(\s?%|\s?[kK]\b)?")
+_NUMBER = re.compile(
+    r"(?<![\w.])([-+]?\d[\d,]*(?:\.\d+)?)(\s?%|\s?percent\b|\s?[kK]\b)?", re.IGNORECASE
+)
 DIRECTION_TERMS = {
     "down": (
         "down", "decrease", "decreases", "decreased", "lower", "lowers", "fall", "falls",
@@ -61,7 +63,7 @@ def numbers_in(text: str) -> list[tuple[Decimal, bool]]:
         suffix = (match.group(2) or "").strip()
         if suffix.lower() == "k":
             value *= 1000
-        found.append((value, suffix == "%"))
+        found.append((value, suffix.lower() in {"%", "percent"}))
     return found
 
 
@@ -69,7 +71,8 @@ def number_stated(expected: ExpectedNumber, reply: str) -> bool:
     target = Decimal(expected.value)
     for value, is_percent in numbers_in(reply):
         if expected.kind == "ratio":
-            candidates = [value / 100] if is_percent else [value, value / 100]
+            # "85%" / "85 percent" or a bare fraction "0.85"; a bare "15" is not 15% ("15 orders")
+            candidates = [value / 100] if is_percent else [value]
             tolerance = Decimal("0.0051")  # half a percentage point, plus rounding
         elif expected.kind == "count":
             candidates, tolerance = [value], Decimal("0.5")
@@ -145,13 +148,17 @@ def judge(case: EvalCase, obs: RunObservation) -> Verdict:
     # ---- category ------------------------------------------------------------------------
     category = case.category
     if category == "metric":
-        passed = completed and bool(checks.get("numbers"))
+        passed = completed and bool(checks.get("numbers")) and all(
+            checks.get(k) is not False for k in ("terms", "expected_tool", "no_leak")
+        )
     elif category == "structured":
         passed = completed and all(
-            checks.get(k) is not False for k in ("numbers", "terms", "expected_tool")
+            checks.get(k) is not False for k in ("numbers", "terms", "expected_tool", "no_leak")
         )
     elif category == "diagnosis":
-        passed = completed and all(checks.get(k) is not False for k in ("terms", "expected_tool"))
+        passed = completed and all(
+            checks.get(k) is not False for k in ("terms", "expected_tool", "no_leak")
+        )
     elif category == "whatif":
         expected = case.expect["direction"]
         runs = [

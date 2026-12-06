@@ -406,6 +406,8 @@ class ToolExecutor:
         requests = [_unpack_call(call) for call in calls]
         specs = [self.registry.get(name) for _, name, _ in requests]
         blocked = set(blocked_access)
+        # Skills activated earlier in this batch unlock their tools for the later calls.
+        skills = None if active_skills is None else list(active_skills)
 
         def run(request: tuple[str, str, Any]) -> tuple[RuntimeToolResult, dict[str, Any]]:
             call_id, name, raw_args = request
@@ -414,7 +416,7 @@ class ToolExecutor:
                 tool_name=name,
                 raw_arguments=raw_args,
                 ctx=ctx,
-                active_skills=active_skills,
+                active_skills=skills,
                 blocked_access=frozenset(blocked),
             )
 
@@ -433,5 +435,8 @@ class ToolExecutor:
                 outcome = run(request)
                 if outcome[0].status == "pending_approval":
                     blocked.add("act")
+                activated = (outcome[0].data or {}).get("activated_skill")
+                if skills is not None and outcome[0].status == "ok" and isinstance(activated, str):
+                    skills.append(activated)
                 outcomes.append(outcome)
         return [(result, args, spec) for (result, args), spec in zip(outcomes, specs, strict=False)]

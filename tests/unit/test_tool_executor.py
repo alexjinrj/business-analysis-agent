@@ -114,3 +114,41 @@ def test_executor_wraps_argument_errors_for_llm_self_correction() -> None:
     )
     assert locked.status == "error"
     assert locked.error_code == "SKILL_NOT_ACTIVE"
+
+
+class _SkillInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    skill_name: str
+
+
+def test_skill_activated_earlier_in_a_batch_unlocks_later_calls() -> None:
+    registry = ToolRegistry(
+        [
+            ToolSpec(
+                name="activate_skill",
+                description="Activate.",
+                input_model=_SkillInput,
+                access="read",
+                handler=lambda inp, ctx: {"activated_skill": inp.skill_name},
+                skill_tags=("core",),
+            ),
+            ToolSpec(
+                name="simulate",
+                description="Specialist tool.",
+                input_model=_SlowReadInput,
+                access="simulate",
+                handler=lambda inp, ctx: {"item": inp.item},
+                skill_tags=("scenario-simulation",),
+            ),
+        ]
+    )
+    executor = ToolExecutor(registry, lambda args, snap: None)
+    ctx = ToolExecutionContext(snapshot_id="s", agent_run_id="r", conversation_id="c")
+    calls = [
+        {"id": "a", "type": "function", "function": {
+            "name": "activate_skill", "arguments": '{"skill_name": "scenario-simulation"}'}},
+        {"id": "b", "type": "function", "function": {
+            "name": "simulate", "arguments": '{"item": 1}'}},
+    ]
+    results = executor.execute_batch(calls, ctx=ctx, active_skills=[])
+    assert [r.status for r, _, _ in results] == ["ok", "ok"]

@@ -169,6 +169,9 @@ def run_case(
         )
     except ValueError as exc:  # request-level refusal, e.g. IDs outside the snapshot's scope
         error = str(exc)
+    except Exception as exc:  # e.g. a network or rate-limit error in a live run
+        # Record it as this run's failure; the other cases (and their results) still count.
+        error = f"{type(exc).__name__}: {exc}"
     elapsed_ms = int((perf_counter() - started) * 1000)
     run_id = (payload or {}).get("agent_run_id", "")
     obs = RunObservation(

@@ -120,3 +120,19 @@ def test_fork_keeps_event_order_across_a_second_boundary(
     monkeypatch.setattr(simulation_store, "datetime", _Clock)
     child = service.fork_session(session.simulation_session_id, "child")
     assert [e.payload["sku"] for e in child.scenario_events] == skus
+
+
+def test_item_without_a_stock_row_has_zero_stock(engine: Engine, tmp_path: Path) -> None:
+    bundle = build(
+        engine, tmp_path, sales=[_so("SO-1", "backlog", 3)], inventory=[_stock(SKU, 0)]
+    )
+    item_id = next(r.data["id"] for r in bundle.records
+                   if r.record_type == "item" and r.data["sku"] == SKU)
+    without = DataSnapshot(
+        manifest=bundle.manifest,
+        records=tuple(r for r in bundle.records
+                      if not (r.record_type == "inventory" and r.data["item_id"] == item_id)),
+    )
+    replenish = _event("inventory_replenishment", sku=SKU, quantity="3")
+    result = run_simulation(without, [replenish], 2, 42)  # raised "expected one ..." before
+    assert result.summary_metrics.ending_backlog == 0

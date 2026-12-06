@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agent.runtime import AgentRuntime
 from api.context import DemoContext
+from api.encoding import to_jsonable
 
 assistant_router = APIRouter(prefix="/api", tags=["assistant"])
 ROUTERS = (assistant_router,)
@@ -73,7 +74,9 @@ def _encode_sse_events(event_stream: Iterator[dict[str, Any]]) -> Iterator[str]:
     try:
         for event in event_stream:
             event_type = str(event.get("type") or "message")
-            encoded = json.dumps(event, ensure_ascii=False)
+            # Same encoding as every JSON response: a Decimal or datetime in an event must not
+            # raise after the 200 header has gone out.
+            encoded = json.dumps(to_jsonable(event), ensure_ascii=False)
             yield f"event: {event_type}\ndata: {encoded}\n\n"
     finally:
         closer = getattr(event_stream, "close", None)

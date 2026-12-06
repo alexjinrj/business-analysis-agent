@@ -371,6 +371,12 @@ def snapshot_to_state(
             state_type="simulated",
         )
 
+    # An item with no stock row has zero stock: orders for it wait, they do not crash the run.
+    for item in items_by_id.values():
+        sku = str(item["sku"])
+        if sku not in positions:
+            positions[sku] = {"item_id": item["id"], "sku": sku, "warehouse_quantities": {}}
+
     for sku, position in positions.items():
         total = sum(position["warehouse_quantities"].values(), Decimal("0"))
         record_id = f"inventory_position:{sku}"

@@ -64,3 +64,51 @@ def test_eval_cli_exit_code(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
     main(["eval", "--llm", "stub", "--filter", "approval", "--out", str(tmp_path),
           "--cases", str(CASES), "--datasets", str(ROOT / "datasets")])
     assert "approval compliance 100.0%" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("reply", "stated"),
+    [
+        ("Fulfilment rate is 15%.", True),
+        ("Fulfilment rate is 15 percent.", True),
+        ("Fulfilment rate is 0.15.", True),
+        ("There are 15 orders in backlog.", False),  # a count, not 15%
+    ],
+)
+def test_ratio_needs_a_percent_or_a_fraction(reply: str, stated: bool) -> None:
+    from evals.cases import ExpectedNumber
+    from evals.judge import number_stated
+
+    expected = ExpectedNumber(fact="fulfilment_rate", kind="ratio", value="0.15")
+    assert number_stated(expected, reply) is stated
+
+
+def test_report_formats_only_rates_as_percentages() -> None:
+    from evals.report import _fmt
+
+    assert _fmt(0.5, "task_success_rate") == "50.0%"
+    assert _fmt(1.0, "avg_model_rounds") == "1.0"
+    assert _fmt(0.042, "estimated_cost") == "0.042"
+
+
+def test_a_crashing_case_is_recorded_and_the_run_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent.runtime import AgentRuntime
+
+    original = AgentRuntime.run
+    calls = {"n": 0}
+
+    def flaky(self: AgentRuntime, *args: object, **kwargs: object) -> object:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionError("gateway reset")
+        return original(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(AgentRuntime, "run", flaky)
+    report = run_eval(
+        cases_path=CASES, datasets_root=ROOT / "datasets", llm_mode="stub", out_dir=tmp_path
+    )
+    runs = [run for case in report["cases"].values() for run in case["runs"]]
+    assert len(runs) == report["case_count"]
+    assert sum("ConnectionError" in str(run.get("error")) for run in runs) == 1

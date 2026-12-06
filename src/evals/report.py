@@ -92,10 +92,12 @@ def summarize(records: list[dict[str, Any]], meta: dict[str, Any]) -> dict[str, 
     }
 
 
-def _fmt(value: Any) -> str:
+def _fmt(value: Any, name: str = "") -> str:
+    """Rates (``*_rate``, ``*_accuracy``) as percentages; everything else as it is."""
+
     if value is None:
         return "–"
-    if isinstance(value, float) and value <= 1:
+    if isinstance(value, float) and name.endswith(("_rate", "_accuracy")):
         return f"{value:.1%}"
     return str(value)
 
@@ -115,7 +117,7 @@ def to_markdown(report: dict[str, Any]) -> str:
         "| Metric | Value |",
         "|---|---|",
     ]
-    lines += [f"| {name} | {_fmt(value)} |" for name, value in overall.items()]
+    lines += [f"| {name} | {_fmt(value, name)} |" for name, value in overall.items()]
     columns = (
         "runs", "task_success_rate", "numeric_accuracy", "expected_tool_hit_rate",
         "grounding_pass_rate", "approval_compliance_rate", "latency_ms_p50",
@@ -128,7 +130,7 @@ def to_markdown(report: dict[str, Any]) -> str:
         "|---|" + "---|" * len(columns),
     ]
     for category, values in report["by_category"].items():
-        lines.append(f"| {category} | " + " | ".join(_fmt(values[c]) for c in columns) + " |")
+        lines.append(f"| {category} | " + " | ".join(_fmt(values[c], c) for c in columns) + " |")
     failed = [
         (case_id, info) for case_id, info in report["cases"].items() if info["pass_rate"] != 1.0
     ]
@@ -137,6 +139,6 @@ def to_markdown(report: dict[str, Any]) -> str:
         lines.append("None.")
     for case_id, info in failed:
         notes = "; ".join(n for run in info["runs"] for n in run["notes"]) or "see JSON"
-        lines.append(f"- `{case_id}` ({info['category']}, pass rate {_fmt(info['pass_rate'])}):"
-                     f" {notes}")
+        rate = _fmt(info["pass_rate"], "pass_rate")
+        lines.append(f"- `{case_id}` ({info['category']}, pass rate {rate}): {notes}")
     return "\n".join(lines) + "\n"
