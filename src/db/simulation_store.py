@@ -288,6 +288,11 @@ class SimulationService:
     def compare_runs(
         self, baseline: SimulationRunResult, alternative: SimulationRunResult
     ) -> dict[str, dict[str, Decimal]]:
+        if (baseline.horizon_days, baseline.random_seed) != (
+            alternative.horizon_days,
+            alternative.random_seed,
+        ):
+            raise ValueError("compared runs must use the same horizon_days and random_seed")
         keys = (
             "ending_backlog",
             "average_waiting_hours",
@@ -302,6 +307,7 @@ class SimulationService:
             "accounts_payable",
             "ending_cash",
             "minimum_cash",
+            "average_cycle_hours",
         )
         first = baseline.summary_metrics.model_dump(mode="python")
         second = alternative.summary_metrics.model_dump(mode="python")

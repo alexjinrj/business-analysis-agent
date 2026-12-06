@@ -236,3 +236,48 @@ def test_operating_model_builds_name_lookups_once(
     monkeypatch.setattr(operation_model, "_names", counted)
     operation_model.OperationModel.from_snapshot(bundle, load_runtime_process_catalog())
     assert sorted(calls) == ["customer", "item", "supplier"]  # not once per order
+
+
+def test_stock_summary_and_diagnosis_use_stock_free_of_reservations(
+    engine: Engine, tmp_path: Path
+) -> None:
+    from domain.analytics.diagnosis import diagnose
+    from domain.analytics.operation_model import OperationModel
+    from domain.process.catalog import load_runtime_process_catalog
+
+    # 10 on hand, 8 held by an order being picked, 5 more wanted, 3 on the way
+    bundle = build(
+        engine, tmp_path,
+        sales=[_so("SO-PICK", "picking", 8), _so("SO-NEXT", "backlog", 5)],
+        inventory=[_stock(SKU, 10)],
+        purchases=[_po("PO-1", "ordered", 3)],
+    )
+    model = OperationModel.from_snapshot(bundle, load_runtime_process_catalog()).to_dict()
+    [position] = [s for s in model["inventory_pool"] if s["sku"] == SKU]
+    assert Decimal(position["reserved"]) == 8 and Decimal(position["available"]) == 2
+    assert Decimal(position["net_after_queue"]) == -3
+    assert position["status"] == "shortage"
+    causes = [
+        cause
+        for d in diagnose(model, "order_to_cash.allocate_inventory")["diagnoses"]
+        for cause in d["causes"]
+        if cause["cause"] == "stock_shortage"
+    ]
+    [sku] = causes[0]["skus"]
+    assert Decimal(sku["shortfall"]) == 3  # 5 wanted, 2 free
+    assert sku["covered_by_incoming"] is True  # the 3 on the way cover it
+
+
+def test_average_wait_counts_queueing_not_work_and_includes_unfinished_orders(
+    engine: Engine, tmp_path: Path
+) -> None:
+    # SO-FREE gets the only unit at once; SO-STUCK waits the whole day for stock
+    bundle = build(
+        engine, tmp_path,
+        sales=[_so("SO-FREE", "backlog", 1), _so("SO-STUCK", "backlog", 5)],
+        inventory=[_stock(SKU, 1)],
+    )
+    metrics = run_simulation(bundle, [], 1, 42).summary_metrics
+    # (0 h + 24 h) / 2 orders; the time SO-FREE spends being worked on is not waiting
+    assert metrics.average_waiting_hours == Decimal("12")
+    assert metrics.average_cycle_hours > 0  # SO-FREE's start-to-finish time, reported apart

@@ -209,6 +209,10 @@ class RunContext:
     cycle_started: dict[str, Decimal] = field(default_factory=dict)
     cycle_elapsed: list[Decimal] = field(default_factory=list)
     cycle_completed: set[str] = field(default_factory=set)
+    # Hours each order in the cycle spent waiting (for stock or for a free worker), not
+    # working; plus the start of a wait still going on.
+    wait_hours: dict[str, Decimal] = field(default_factory=dict)
+    waiting_since: dict[str, Decimal] = field(default_factory=dict)
     # A delivery wait per order, woken when a scenario event moves that order's delivery.
     delivery_changed: dict[str, simpy.Event] = field(default_factory=dict)
     stockout_count: int = 0
@@ -571,10 +575,17 @@ def _run_workflow(
         activity_run_id = context.state.start_activity(
             definition.process_id, activity.id, subject_id, references, context.now
         )
+        measured = subject_id in context.cycle_started and subject_id not in context.cycle_completed
+        if measured:
+            context.waiting_since[subject_id] = context.now
         yield context.env.process(_reserve_waiting_effects(context, activity, bindings))
         resource = activity.resource
         if resource is not None:
             yield context.pools[resource].acquire()
+        if measured:
+            waited = context.now - context.waiting_since.pop(subject_id)
+            so_far = context.wait_hours.get(subject_id, Decimal("0"))
+            context.wait_hours[subject_id] = so_far + waited
         context.state.mark_activity_running(activity_run_id, context.now)
         if activity.on_start is not None:
             context.record_event(activity.on_start, definition.process_id, activity.id, bindings)
@@ -1014,7 +1025,14 @@ def _checkpoint(context: RunContext, day: int) -> None:
 
 
 def _result_metrics(context: RunContext) -> SimulationMetrics:
-    waiting = (
+    # Average wait over every order in the cycle, finished or not: time queued for stock or
+    # a worker, with a wait still going on at the horizon counted up to the horizon.
+    waits = dict.fromkeys(context.cycle_started, Decimal("0"))
+    waits.update(context.wait_hours)
+    for subject_id, since in context.waiting_since.items():
+        waits[subject_id] = waits.get(subject_id, Decimal("0")) + (context.horizon_hours - since)
+    waiting = sum(waits.values(), Decimal("0")) / len(waits) if waits else Decimal("0")
+    cycle = (
         sum(context.cycle_elapsed, Decimal("0")) / len(context.cycle_elapsed)
         if context.cycle_elapsed
         else Decimal("0")
@@ -1048,6 +1066,7 @@ def _result_metrics(context: RunContext) -> SimulationMetrics:
     return SimulationMetrics(
         ending_backlog=active - fulfilled,
         average_waiting_hours=_number(waiting),
+        average_cycle_hours=_number(cycle),
         fulfilment_rate=_number(fulfilment),
         resource_utilization=utilization,
         stockout_count=context.stockout_count,

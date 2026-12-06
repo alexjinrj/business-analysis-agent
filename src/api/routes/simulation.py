@@ -217,6 +217,16 @@ def compare(
         raise HTTPException(
             status_code=422, detail="Both sessions must start from the same snapshot."
         )
+    if (request.baseline.horizon_days, request.baseline.random_seed) != (
+        request.alternative.horizon_days,
+        request.alternative.random_seed,
+    ):
+        # A different horizon or seed changes every metric by itself; the difference could
+        # not be put down to the scenario.
+        raise HTTPException(
+            status_code=422,
+            detail="Both runs must use the same horizon_days and random_seed.",
+        )
 
     # Step 2: Execute both detached simulation runs and compute deterministic metric deltas.
     try:

@@ -98,5 +98,22 @@ def test_database_stamped_at_a_removed_revision_still_upgrades(tmp_path: Path) -
     try:
         indexes = {i["name"] for i in inspect(engine).get_indexes("accounting_impacts")}
         assert "ix_accounting_impacts_simulation_run_id" in indexes  # 0013
+        columns = {c["name"] for c in inspect(engine).get_columns("approval_requests")}
+        assert {"execution_owner", "execution_lease_until"} <= columns  # 0014
+    finally:
+        engine.dispose()
+
+
+def test_approval_lease_columns_are_added_to_an_older_table(tmp_path: Path) -> None:
+    from db.engine import create_schema
+
+    engine = make_engine(sqlite_url(tmp_path / "older.db"))
+    try:
+        with engine.begin() as conn:  # approval_requests as 0012 created it
+            conn.exec_driver_sql("CREATE TABLE approval_requests (id VARCHAR(36) PRIMARY KEY)")
+        create_schema(engine)
+        create_schema(engine)  # idempotent
+        columns = {c["name"] for c in inspect(engine).get_columns("approval_requests")}
+        assert {"execution_owner", "execution_lease_until"} <= columns
     finally:
         engine.dispose()

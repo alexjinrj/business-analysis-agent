@@ -202,11 +202,23 @@ def _at_gate(order: ProcessObject, gate_nodes: set[str]) -> bool:
     return order.current_node_id in gate_nodes and order.status != "paid"
 
 
+def _reserved_by_sku(
+    sales: list[ProcessObject], definition: ProcessDefinition
+) -> dict[str, Decimal]:
+    """Stock held by orders already past the gate whose goods have not left (e.g. picking)."""
+
+    reserved: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    for so in sales:
+        if holds_reservation(definition, so.current_node_id, so.status):
+            reserved[so.sku] += so.quantity
+    return dict(reserved)
+
+
 def _apply_stock_gates(
     sales: list[ProcessObject],
     stock: dict[str, _Stock],
     gate_nodes: set[str],
-    definition: ProcessDefinition,
+    reserved: dict[str, Decimal],
 ) -> None:
     """Allocate stock to gated orders by priority, then age; mark the rest as blocked.
 
@@ -215,9 +227,8 @@ def _apply_stock_gates(
     """
 
     remaining = {sku: s.on_hand for sku, s in stock.items()}
-    for so in sales:
-        if holds_reservation(definition, so.current_node_id, so.status):
-            remaining[so.sku] = remaining.get(so.sku, Decimal("0")) - so.quantity
+    for sku, held in reserved.items():
+        remaining[sku] = remaining.get(sku, Decimal("0")) - held
     waiting = sorted(
         (so for so in sales if _at_gate(so, gate_nodes)),
         key=lambda o: (-o.priority, o.entered_node_at, o.object_number),
@@ -409,8 +420,13 @@ def _inventory_pool(
     purchases: list[ProcessObject],
     stock: dict[str, _Stock],
     gate_nodes: set[str],
+    reserved: dict[str, Decimal],
 ) -> list[dict[str, Any]]:
-    """Per SKU: stock on hand vs. demand waiting at the gate vs. replenishment on the way."""
+    """Per SKU: free stock vs. demand waiting at the gate vs. replenishment on the way.
+
+    Free stock (``available``) is on hand minus what orders past the gate already hold, the
+    same amount the stock gates allocate from.
+    """
 
     demand: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
     for so in sales:
@@ -424,11 +440,12 @@ def _inventory_pool(
             incoming[po.sku] += po.quantity
 
     rows = []
-    for sku in sorted(set(stock) | set(demand)):
+    for sku in sorted(set(stock) | set(demand) | set(reserved)):
         s = stock.get(sku)
         on_hand = s.on_hand if s else Decimal("0")
+        held = reserved.get(sku, Decimal("0"))
         reorder_point = s.reorder_point if s else Decimal("0")
-        net_after = on_hand - demand[sku]
+        net_after = on_hand - held - demand[sku]
         status = "shortage" if net_after < 0 else "low" if on_hand <= reorder_point else "healthy"
         rows.append(
             {
@@ -442,6 +459,8 @@ def _inventory_pool(
                 "incoming_p2p_qty": incoming[sku],
                 "linked_pos": linked.get(sku, []),
                 "status": status,
+                "reserved": held,
+                "available": on_hand - held,
             }
         )
     return rows
@@ -566,7 +585,8 @@ class OperationModel:
             so.linked_replenishment_pos = list(pos_by_sku.get(so.sku, []))
 
         gate_nodes = _stock_gate_nodes(catalog)
-        _apply_stock_gates(sales, stock, gate_nodes, catalog.definition("order_to_cash"))
+        reserved = _reserved_by_sku(sales, catalog.definition("order_to_cash"))
+        _apply_stock_gates(sales, stock, gate_nodes, reserved)
         objects = purchases + sales
         lanes = [
             _build_lane(
@@ -583,7 +603,7 @@ class OperationModel:
             objects=objects,
             lanes=lanes,
             resource_pools=_serialize_pools(pools),
-            inventory_pool=_inventory_pool(sales, purchases, stock, gate_nodes),
+            inventory_pool=_inventory_pool(sales, purchases, stock, gate_nodes, reserved),
         )
 
     def to_dict(self) -> dict[str, Any]:
