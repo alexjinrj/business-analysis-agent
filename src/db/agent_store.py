@@ -56,13 +56,23 @@ class AgentStore:
     def recent_turns(self, conversation_id: str, *, limit: int = 6) -> list[TurnRecord]:
         """Load recent completed turns plus structured EvidenceDigests for cross-turn memory."""
 
+        if limit <= 0:
+            return []
         with Session(self.engine) as db:
-            rows = db.scalars(
+            # Newest first, until ``limit`` completed turns are found: failed turns in between
+            # must not push completed ones out of a fixed-size window.
+            rows: list[AgentRunRow] = []
+            completed = 0
+            for row in db.scalars(
                 select(AgentRunRow)
                 .where(AgentRunRow.conversation_id == conversation_id)
                 .order_by(AgentRunRow.created_at.desc(), AgentRunRow.id)
-                .limit(max(limit * 2, 12))
-            ).all()
+                .execution_options(yield_per=50)
+            ):
+                rows.append(row)
+                completed += (row.payload or {}).get("status") == "completed"
+                if completed >= limit:
+                    break
 
             approval_ids = [
                 str(digest.get("approval_id"))

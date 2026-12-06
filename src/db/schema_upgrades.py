@@ -168,8 +168,27 @@ def upgrade_tool_call_audit_chain(conn: Connection) -> bool:
     return changed or bool(unchained)
 
 
+# Lookup indexes added after their tables (0013): runs and events are read by session, and
+# accounting impacts by run.
+_LOOKUP_INDEXES = (
+    ("simulation_events", "simulation_session_id"),
+    ("simulation_runs", "simulation_session_id"),
+    ("accounting_impacts", "simulation_run_id"),
+)
+
+
+def add_lookup_indexes(conn: Connection) -> None:
+    tables = set(sa.inspect(conn).get_table_names())
+    for table, column in _LOOKUP_INDEXES:
+        if table in tables:
+            conn.execute(
+                sa.text(f"CREATE INDEX IF NOT EXISTS ix_{table}_{column} ON {table} ({column})")
+            )
+
+
 def upgrade_legacy_schema(conn: Connection) -> None:
     """Apply every in-place upgrade (idempotent)."""
 
     upgrade_tool_call_audit_keys(conn)
     upgrade_tool_call_audit_chain(conn)
+    add_lookup_indexes(conn)

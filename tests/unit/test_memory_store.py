@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from pathlib import Path
+from time import sleep
+
 from agent.memory import build_context_messages, extract_evidence_digests
 from agent.state import EvidenceDigest, TurnRecord
 
@@ -95,3 +98,27 @@ def test_build_context_messages_injects_digests_and_evicts_whole_oldest_turns() 
     assert messages[2]["content"].startswith("Question 3")
     assert "snap-3" in messages[3]["content"]
     assert all("Broken turn" not in m["content"] for m in messages)
+
+
+def test_recent_turns_skips_failed_turns_and_honours_zero(tmp_path: Path) -> None:
+    from db.agent_store import AgentStore
+    from db.engine import create_schema, make_engine, sqlite_url
+
+    engine = make_engine(sqlite_url(tmp_path / "memory.db"))
+    create_schema(engine)
+    store = AgentStore(engine)
+    statuses = ["completed", "completed"] + ["failed"] * 20  # oldest first
+    for index, status in enumerate(statuses):
+        store.save(
+            {
+                "agent_run_id": f"run-{index:02d}",
+                "conversation_id": "conv",
+                "status": status,
+                "echo": f"question {index}",
+                "reply": f"answer {index}",
+            }
+        )
+        sleep(0.001)  # distinct created_at
+    turns = store.recent_turns("conv", limit=2)
+    assert [t.agent_run_id for t in turns] == ["run-00", "run-01"]
+    assert store.recent_turns("conv", limit=0) == []

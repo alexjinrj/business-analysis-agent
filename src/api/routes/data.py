@@ -34,7 +34,9 @@ class ImportDatasetPayload(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    files: dict[str, Annotated[str, Field(min_length=1, max_length=4_000_000)]]
+    files: dict[str, Annotated[str, Field(min_length=1, max_length=4_000_000)]] = Field(
+        max_length=len(contract.DATASET_FILE_ORDER)  # 8 files: no room for padding keys
+    )
     data_origin: Literal["source", "derived", "synthetic"] = "source"
 
 
@@ -73,8 +75,9 @@ def get_overview(context: ContextDependency) -> dict[str, Any]:
     """Return all Data & BI headline KPIs, chart series, and Operations snapshot summary."""
 
     # Step 1: Build read-only dashboard service from the frozen base snapshot.
-    manifest = context.base_manifest()
-    service = BusinessDashboardService(context.base_snapshot())
+    snapshot = context.base_snapshot()  # read once: every figure below is from this snapshot
+    manifest = snapshot.manifest
+    service = BusinessDashboardService(snapshot)
 
     # Step 2: Compute deterministic per-domain slices needed by Overview charts and Operations.
     sales_data = service.sales()
@@ -181,15 +184,16 @@ def import_dataset(
                 raise HTTPException(status_code=422, detail=f"unknown dataset file {name!r}")
             files[name] = Path(tmp) / f"{name}.csv"
             files[name].write_text(text, encoding="utf-8")
-        try:
-            result = CsvImporter(context.engine, source_system="upload").import_dataset(
-                files,
-                default_data_origin=body.data_origin,
-                manifest={"dataset": "Uploaded dataset", "data_origin": body.data_origin},
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return _publish(context, result)
+        with context.import_lock:
+            try:
+                result = CsvImporter(context.engine, source_system="upload").import_dataset(
+                    files,
+                    default_data_origin=body.data_origin,
+                    manifest={"dataset": "Uploaded dataset", "data_origin": body.data_origin},
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            return _publish(context, result)
 
 
 @tables_router.post("/import/demo")
@@ -205,8 +209,9 @@ def import_demo(
     data_dir = Path(request.app.state.settings.demo_data_dir).parent / body.dataset
     if not data_dir.is_dir():
         raise HTTPException(status_code=404, detail=f"dataset directory not found: {body.dataset}")
-    try:
-        result = import_demo_dataset(context.engine, data_dir)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return _publish(context, result)
+    with context.import_lock:
+        try:
+            result = import_demo_dataset(context.engine, data_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return _publish(context, result)

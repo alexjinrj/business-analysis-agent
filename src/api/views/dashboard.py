@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from decimal import Decimal
+from functools import wraps
 from typing import Any, cast
 
 from domain.analytics.metrics import (
@@ -21,13 +23,28 @@ def _serialize(payload: dict[str, Any]) -> dict[str, Any]:
     return cast(dict[str, Any], canonical_data(payload))
 
 
+def _once(method: Callable[[Any], dict[str, Any]]) -> Callable[[Any], dict[str, Any]]:
+    """Compute a module once per service (``overview`` reuses the module results)."""
+
+    @wraps(method)
+    def wrapper(self: Any) -> dict[str, Any]:
+        memo: dict[str, dict[str, Any]] = self._memo
+        if method.__name__ not in memo:
+            memo[method.__name__] = method(self)
+        return memo[method.__name__]
+
+    return wrapper
+
+
 class BusinessDashboardService:
     """Build read-only business BI views purely from one immutable DataSnapshot."""
 
     def __init__(self, snapshot: DataSnapshot) -> None:
         self.snapshot = snapshot
         self.tables = build_tables(snapshot)
+        self._memo: dict[str, dict[str, Any]] = {}
 
+    @_once
     def sales(self) -> dict[str, Any]:
         rows = self.tables["sales_orders"]
         summary = sales_summary(rows, as_of=self.snapshot.manifest.as_of_time)
@@ -71,6 +88,7 @@ class BusinessDashboardService:
             }
         )
 
+    @_once
     def inventory(self) -> dict[str, Any]:
         inventory_rows = self.tables["inventory"]
         graded = inventory_risk(self.tables["items"], inventory_rows, self.tables["sales_orders"])
@@ -98,6 +116,7 @@ class BusinessDashboardService:
             }
         )
 
+    @_once
     def accounting(self) -> dict[str, Any]:
         rows = self.tables["opening_balances"]
         balances = balances_by_account(rows)
@@ -130,6 +149,7 @@ class BusinessDashboardService:
             }
         )
 
+    @_once
     def operations(self) -> dict[str, Any]:
         objects = records_of(self.snapshot, "business_object")
         resources = self.tables["resources"]
@@ -170,6 +190,7 @@ class BusinessDashboardService:
             }
         )
 
+    @_once
     def performance(self) -> dict[str, Any]:
         """Gross margin, inventory turnover, trend buckets and top SKUs (Data & BI page)."""
 

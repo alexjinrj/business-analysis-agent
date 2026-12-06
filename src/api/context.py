@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from sqlalchemy import Engine
@@ -51,6 +52,9 @@ class DemoContext:
         self.simulations = SimulationService(engine, process_catalog)
         self.process_catalog = process_catalog
         self._import_id = self.snapshots.latest_import_id()
+        # One import (and its snapshot publish) at a time, so the published snapshot is always
+        # the last import's: two overlapping imports cannot publish in the wrong order.
+        self.import_lock = Lock()
 
     @classmethod
     def bootstrap(cls, settings: Settings) -> DemoContext:

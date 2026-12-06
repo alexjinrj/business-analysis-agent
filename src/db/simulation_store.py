@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections import OrderedDict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from threading import Lock
 from typing import Any, cast
@@ -138,7 +138,8 @@ class SimulationService:
                         event_type=event.event_type,
                         effective_day=event.effective_day,
                         payload=event.model_dump(mode="json")["payload"],
-                        created_at=now.replace(microsecond=min(now.microsecond + index, 999999)),
+                        # strictly increasing, also across a second boundary: keeps the order
+                        created_at=now + timedelta(microseconds=index),
                     )
                 )
         return self.get_session(child_id)

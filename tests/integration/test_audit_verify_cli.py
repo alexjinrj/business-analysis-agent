@@ -33,3 +33,24 @@ def test_audit_verify_reports_tampered_row(
     out = capsys.readouterr().out
     assert "BROKEN at seq=2" in out
     assert "modified" in out
+
+
+def test_audit_verify_does_not_write_to_the_database(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "backup.db"
+    engine = make_engine(sqlite_url(db_path))
+    create_schema(engine)
+    ctx = ToolExecutionContext(snapshot_id="s", agent_run_id="r", conversation_id="c")
+    AgentStore(engine).audit(
+        RuntimeToolResult(tool_call_id="c0", tool_name="t", status="ok"), {}, ctx, 1
+    )
+    engine.dispose()
+    before = db_path.read_bytes()
+    db_path.chmod(0o444)  # a read-only backup
+    try:
+        main(["audit", "verify", "--database", str(db_path)])
+    finally:
+        db_path.chmod(0o644)
+    assert "Audit chain OK: 1 rows verified." in capsys.readouterr().out
+    assert db_path.read_bytes() == before

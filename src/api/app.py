@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import anyio
 from fastapi import FastAPI, Request
 
 from api.context import DemoContext
@@ -45,8 +46,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             and os.getenv("BC_VALIDATE_LLM_ON_STARTUP", "1") != "0"
         ):
             logger = logging.getLogger("business_coordinator.startup")
-            try:
-                health = app.state.runtime.check_llm_health(force=True)
+            try:  # a network probe: keep it off the event loop
+                health = await anyio.to_thread.run_sync(
+                    lambda: app.state.runtime.check_llm_health(force=True)
+                )
                 if health.get("status") in {"connected", "degraded_fallback"}:
                     logger.info("LLM connectivity validated: %s", health)
                 else:
@@ -57,6 +60,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             app.state.runtime.close()
+            app.state.context.engine.dispose()
 
     # Step 2: Instantiate FastAPI with deterministic Decimal JSON serialization.
     app = FastAPI(

@@ -53,7 +53,7 @@ def _cmd_migrate(args: argparse.Namespace) -> None:
 
     db_path = load_settings().db_path.resolve()
     print(f"Target database: {db_path}")
-    print("Target revision: head (0012_human_approval)")
+    print("Target revision: head (0013_lookup_indexes)")
     if not args.apply:
         print("Preview only. Stop API, back up this database, then rerun with --apply.")
         return
@@ -70,8 +70,19 @@ def _cmd_audit_verify(args: argparse.Namespace) -> None:
     if not db_path.is_file():
         print(f"No database at {db_path}")
         sys.exit(2)
-    engine = make_engine(sqlite_url(db_path))
-    create_schema(engine)  # brings older databases up to date, chaining existing rows
+    # Read-only: a verifier must not change the database it checks (it may be a backup).
+    from sqlalchemy import create_engine, inspect
+
+    engine = create_engine(f"sqlite:///file:{db_path.resolve()}?mode=ro&uri=true")
+    inspector = inspect(engine)
+    columns = (
+        {c["name"] for c in inspector.get_columns("tool_call_audit")}
+        if inspector.has_table("tool_call_audit")
+        else set()
+    )
+    if "row_hash" not in columns:
+        print("This database predates the audit hash chain; run `app migrate --apply` first.")
+        sys.exit(2)
     with engine.connect() as conn:
         report = verify_chain(conn)
     print(report.describe())

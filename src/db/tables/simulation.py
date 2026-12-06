@@ -28,7 +28,9 @@ class SimulationSessionRow(Base):
 class SimulationEventRow(Base):
     __tablename__ = "simulation_events"
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    simulation_session_id: Mapped[str] = mapped_column(ForeignKey("simulation_sessions.id"))
+    simulation_session_id: Mapped[str] = mapped_column(
+        ForeignKey("simulation_sessions.id"), index=True
+    )
     event_type: Mapped[str] = mapped_column(String(80))
     effective_day: Mapped[Decimal] = mapped_column(Numeric(12, 4))
     payload: Mapped[dict[str, Any]] = mapped_column(JSON)
@@ -38,7 +40,9 @@ class SimulationEventRow(Base):
 class SimulationRunRow(Base):
     __tablename__ = "simulation_runs"
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    simulation_session_id: Mapped[str] = mapped_column(ForeignKey("simulation_sessions.id"))
+    simulation_session_id: Mapped[str] = mapped_column(
+        ForeignKey("simulation_sessions.id"), index=True
+    )
     snapshot_hash: Mapped[str] = mapped_column(String(64))
     process_definition_version: Mapped[str] = mapped_column(String(255))
     process_definition_hash: Mapped[str] = mapped_column(String(64))
@@ -61,7 +65,9 @@ class SimulationResultRow(Base):
 class AccountingImpactRow(Base):
     __tablename__ = "accounting_impacts"
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    simulation_run_id: Mapped[str] = mapped_column(ForeignKey("simulation_runs.id"))
+    simulation_run_id: Mapped[str] = mapped_column(
+        ForeignKey("simulation_runs.id"), index=True
+    )
     event_type: Mapped[str] = mapped_column(String(80))
     object_id: Mapped[str] = mapped_column(String(36))
     simulated_hour: Mapped[Decimal] = mapped_column(Numeric(14, 4))

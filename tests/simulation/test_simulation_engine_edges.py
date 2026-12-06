@@ -92,3 +92,31 @@ def test_received_stock_is_in_the_state_before_a_waiting_order_takes_it(
     monkeypatch.setattr(SimulationState, "update", spy)
     run_simulation(bundle, [], 5, 42)
     assert seen and min(seen) >= 0, seen
+
+
+def test_fork_keeps_event_order_across_a_second_boundary(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+
+    import db.simulation_store as simulation_store
+    from db.simulation_store import SimulationService
+
+    bundle = build(engine, tmp_path, sales=[_so("SO-1", "paid", 1)], inventory=[_stock(SKU, 0)])
+    service = SimulationService(engine)
+    session = service.create_session(bundle.manifest.snapshot_id, "parent")
+    skus = [f"SKU-{n}" for n in range(5)]
+    for sku in skus:
+        service.add_event(
+            session.simulation_session_id,
+            _event("inventory_replenishment", sku=sku, quantity="1"),
+        )
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            return datetime(2026, 12, 1, 9, 0, 0, 999_998, tzinfo=UTC)  # 2 µs before a second
+
+    monkeypatch.setattr(simulation_store, "datetime", _Clock)
+    child = service.fork_session(session.simulation_session_id, "child")
+    assert [e.payload["sku"] for e in child.scenario_events] == skus

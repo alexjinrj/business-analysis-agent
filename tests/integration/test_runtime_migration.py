@@ -94,3 +94,9 @@ def test_database_stamped_at_a_removed_revision_still_upgrades(tmp_path: Path) -
     command.upgrade(config, "0004_agent_runs")
     command.stamp(config, "0007_workbench_items")
     command.upgrade(config, "head")  # failed with "Can't locate revision" before
+    engine = make_engine(sqlite_url(tmp_path / "old.db"))
+    try:
+        indexes = {i["name"] for i in inspect(engine).get_indexes("accounting_impacts")}
+        assert "ix_accounting_impacts_simulation_run_id" in indexes  # 0013
+    finally:
+        engine.dispose()
