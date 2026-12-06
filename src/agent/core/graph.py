@@ -31,7 +31,7 @@ from typing import Any, cast
 
 from langgraph.graph import END, START, StateGraph
 
-from agent.core.llm import LLMClient, LLMError, StreamCancelledError
+from agent.core.llm import LLMClient, LLMError, StreamCancelledError, request_deadline
 from agent.guardrails import (
     RuntimeLimits,
     assess_input,
@@ -309,26 +309,29 @@ def build_agent_graph(deps: GraphDependencies) -> Any:
                 )
                 _emit("status", stage="answering" if wrap_up else "thinking", round=round_number)
                 stream_fn = getattr(client, "stream_complete", None)
-                if _EVENT_SINK.get() is not None and callable(stream_fn):
-                    reply = dict(
-                        stream_fn(
-                            sent,
-                            tools,
-                            on_token=lambda delta: _emit("token", delta=delta, round=round_number),
-                            on_reset=lambda reason: _emit(
-                                "stream_reset", reason=reason, round=round_number
-                            ),
-                            cancel_event=_CANCEL_EVENT.get(),
+                with request_deadline(state.get("deadline_monotonic")):
+                    if _EVENT_SINK.get() is not None and callable(stream_fn):
+                        reply = dict(
+                            stream_fn(
+                                sent,
+                                tools,
+                                on_token=lambda delta: _emit(
+                                    "token", delta=delta, round=round_number
+                                ),
+                                on_reset=lambda reason: _emit(
+                                    "stream_reset", reason=reason, round=round_number
+                                ),
+                                cancel_event=_CANCEL_EVENT.get(),
+                            )
                         )
-                    )
-                else:
-                    reply = dict(client.complete(sent, tools))
-                    if not reply.get("tool_calls") and isinstance(reply.get("content"), str):
-                        _emit("token", delta=reply["content"], round=round_number)
+                    else:
+                        reply = dict(client.complete(sent, tools))
+                        if not reply.get("tool_calls") and isinstance(reply.get("content"), str):
+                            _emit("token", delta=reply["content"], round=round_number)
                 _raise_if_cancelled()
                 usage = reply.pop("_usage", {})
-                if isinstance(usage, dict) and usage:
-                    usage_log.append(usage)
+                # One entry per model round, even when the endpoint reported no usage.
+                usage_log.append(dict(usage) if isinstance(usage, dict) else {})
                 return reply
 
             out_of_budget = (
@@ -364,6 +367,10 @@ def build_agent_graph(deps: GraphDependencies) -> Any:
                 "tool_definitions": tools,
                 "model_usage": usage_log,
             }
+            if calls and answered:
+                # Text streamed before the tool calls is thinking, not the answer: clear it so
+                # the streamed reply matches the stored one.
+                _emit("stream_reset", reason="tool_calls", round=round_number)
             if not calls:  # final answer
                 reply = assistant.get("content")
                 if not isinstance(reply, str) or not reply.strip():

@@ -109,3 +109,36 @@ def test_unknown_field_lists_allowed_fields() -> None:
         )
     with pytest.raises(ValueError, match="no relation"):
         run_query(DatasetQuery(table="items", expand=["name"]), _source("adventureworks_demo"))
+
+
+@pytest.mark.parametrize(
+    ("actual", "op", "value", "expected"),
+    [
+        (Decimal("10.00"), "eq", 10, True),
+        ("10.00", "eq", "10", True),
+        (Decimal("10.00"), "in", [5, 10], True),
+        (Decimal("10.00"), "ne", 10, False),
+        ("007", "eq", "7", False),  # codes stay text
+        ("WB-H098", "eq", "wb-h098", True),
+        (None, "lte", "10", False),  # empty is not "below" anything
+        ("", "gte", "0", False),
+        (Decimal("3"), "lte", "10", True),
+    ],
+)
+def test_filter_compares_numbers_as_numbers(
+    actual: object, op: str, value: object, expected: bool
+) -> None:
+    from domain.analytics.query import RecordFilter, _matches
+
+    assert _matches({"x": actual}, RecordFilter(field="x", op=op, value=value)) is expected
+
+
+@pytest.mark.parametrize("descending", [True, False])
+def test_empty_values_sort_last_in_both_directions(descending: bool) -> None:
+    from domain.analytics.query import _sorted
+
+    rows = [{"v": None}, {"v": Decimal("2")}, {"v": ""}, {"v": Decimal("5")}]
+    ordered = [row["v"] for row in _sorted(rows, lambda r: r["v"], descending)]
+    numbers = [Decimal("5"), Decimal("2")] if descending else [Decimal("2"), Decimal("5")]
+    assert ordered[:2] == numbers
+    assert all(v in (None, "") for v in ordered[2:])

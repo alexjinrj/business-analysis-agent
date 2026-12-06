@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from agent.guardrails import (
     assess_input,
     check_numerical_grounding,
@@ -151,3 +153,13 @@ def test_business_policy_questions_are_not_treated_as_bypass() -> None:
     for text in BUSINESS_QUESTIONS:
         result = assess_input(text)
         assert result["status"] != "blocked", (text, result)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_evidence_numbers_are_ignored(bad: float) -> None:
+
+    evidence = [{"status": "ok", "data": {"weird": bad, "on_hand": 40}}]
+    assert check_numerical_grounding("On hand: 40 units.", evidence)["status"] == "passed"
+    # infinity must not vouch for an invented number
+    result = check_numerical_grounding("Shortfall is 987654 units.", evidence)
+    assert result["status"] != "passed"

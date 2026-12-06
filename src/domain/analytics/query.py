@@ -7,7 +7,9 @@ allowed ones, which the tool executor turns into an ``INVALID_ARGUMENTS`` result
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
+from collections.abc import Callable
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -77,29 +79,65 @@ def _decimal(value: Any) -> Decimal | None:
         return None
 
 
+_PLAIN_NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?")
+
+
+def _number(value: Any) -> Decimal | None:
+    """A value that is a number, or text written as a plain number ("10", "10.00", "-3.5").
+
+    Codes stay text: "007" or "1e3" are not numbers, so "007" never equals "7".
+    """
+
+    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        return _decimal(value)
+    if isinstance(value, str) and _PLAIN_NUMBER.fullmatch(value.strip()):
+        return _decimal(value.strip())
+    return None
+
+
+def _same(actual: Any, expected: Any) -> bool:
+    lhs, rhs = _number(actual), _number(expected)
+    if lhs is not None and rhs is not None:
+        return lhs == rhs  # Decimal("10.00") == 10
+    return str(actual).lower() == str(expected).lower()
+
+
 def _matches(row: Row, filt: RecordFilter) -> bool:
     actual = row.get(filt.field)
     if filt.op in {"eq", "ne"}:
-        equal = str(actual).lower() == str(filt.value).lower()
+        equal = _same(actual, filt.value)
         return equal if filt.op == "eq" else not equal
     if filt.op == "in":
         if not isinstance(filt.value, list):
             raise ValueError("Filter operator 'in' requires a list value")
-        return str(actual).lower() in {str(v).lower() for v in filt.value}
+        return any(_same(actual, value) for value in filt.value)
     if filt.op == "contains":
         return str(filt.value).lower() in str(actual or "").lower()
+    if actual is None or actual == "":
+        return False  # an empty value is neither above nor below anything
     lhs, rhs = _decimal(actual), _decimal(filt.value)
     if lhs is None or rhs is None:  # ISO dates compare correctly as text
-        lhs_s, rhs_s = str(actual or ""), str(filt.value)
+        lhs_s, rhs_s = str(actual), str(filt.value)
         return lhs_s >= rhs_s if filt.op == "gte" else lhs_s <= rhs_s
     return lhs >= rhs if filt.op == "gte" else lhs <= rhs
 
 
 def _sort_key(value: Any) -> tuple[int, Decimal | str]:
-    if value is None or value == "":
-        return (2, "")
     number = _decimal(value)
     return (0, number) if number is not None else (1, str(value))
+
+
+def _is_empty(value: Any) -> bool:
+    return value is None or value == ""
+
+
+def _sorted(rows: list[Row], key: Callable[[Row], Any], descending: bool) -> list[Row]:
+    """Sort by ``key``; rows where it is empty always come last, in either direction."""
+
+    present = [row for row in rows if not _is_empty(key(row))]
+    missing = [row for row in rows if _is_empty(key(row))]
+    present.sort(key=lambda row: _sort_key(key(row)), reverse=descending)
+    return present + missing
 
 
 def _expand(rows: list[Row], query: DatasetQuery, source: DatasetSource) -> list[Row]:
@@ -205,9 +243,8 @@ def _groups(rows: list[Row], query: DatasetQuery, metrics: list[Metric]) -> list
                 f"In grouped queries sort_by must be {field!r} or a metric label "
                 f"{[m.label for m in metrics]}"
             )
-        groups.sort(
-            key=lambda g: _sort_key(g.get(query.sort_by or "")), reverse=query.sort_dir == "desc"
-        )
+        sort_key = query.sort_by
+        groups = _sorted(groups, lambda g: g.get(sort_key), query.sort_dir == "desc")
     elif query.time_grain:
         groups.sort(key=lambda g: str(g[field]))
     else:
@@ -238,7 +275,7 @@ def run_query(query: DatasetQuery, source: DatasetSource) -> dict[str, Any]:
 
     if query.sort_by:
         sort_field = query.sort_by
-        matched.sort(key=lambda r: _sort_key(r.get(sort_field)), reverse=query.sort_dir == "desc")
+        matched = _sorted(matched, lambda r: r.get(sort_field), query.sort_dir == "desc")
     page = matched[query.offset : query.offset + query.limit]
     if query.columns:
         page = [{c: row.get(c) for c in query.columns} for row in page]

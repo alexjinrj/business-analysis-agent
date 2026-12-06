@@ -50,6 +50,7 @@ class DemoContext:
         self.snapshots = SnapshotStore(engine)
         self.simulations = SimulationService(engine, process_catalog)
         self.process_catalog = process_catalog
+        self._import_id = self.snapshots.latest_import_id()
 
     @classmethod
     def bootstrap(cls, settings: Settings) -> DemoContext:
@@ -80,7 +81,17 @@ class DemoContext:
         return self.snapshots.load_snapshot(snapshot_id)
 
     def base_manifest(self) -> SnapshotMeta:
-        return self.base_snapshot().manifest
+        return self.snapshots.load_manifest(self.base_snapshot_id)
+
+    def follow_latest_import(self) -> str:
+        """For a second process on the same database (the MCP server): if another process
+        imported a dataset since, publish its snapshot here too. Returns the base snapshot ID."""
+
+        latest = self.snapshots.latest_import_id()
+        if latest != self._import_id:
+            self.refresh_base_snapshot()  # idempotent: same data, same snapshot ID
+            self._import_id = latest
+        return self.base_snapshot_id
 
     def refresh_base_snapshot(self, as_of: datetime | None = None) -> SnapshotMeta:
         """Publish the business tables as a fresh snapshot (as of the latest business time)."""
@@ -88,6 +99,7 @@ class DemoContext:
         target_as_of = as_of or self.snapshots.latest_business_timestamp()
         meta = self.snapshots.create_snapshot(target_as_of, company_id=COMPANY_ID)
         self.base_snapshot_id = meta.snapshot_id
+        self._import_id = self.snapshots.latest_import_id()
         return meta
 
     def counts(self) -> dict[str, int]:

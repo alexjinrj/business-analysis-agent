@@ -216,7 +216,8 @@ class ApprovalStore:
             row = PurchaseOrderDraftRow(
                 id=draft_id,
                 approval_id=approval_id,
-                order_number=f"DRAFT-{approval_id[:8].upper()}",
+                # The whole ID (32 hex digits; 38 characters fit String(40)): a prefix can collide.
+                order_number=f"DRAFT-{approval_id.replace('-', '').upper()[:34]}",
                 supplier_number=supplier_number,
                 sku=sku,
                 quantity=quantity,

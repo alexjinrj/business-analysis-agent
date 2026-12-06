@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
+import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
 from api.app import create_app
@@ -140,3 +142,53 @@ def test_imported_dataset_survives_a_restart(settings: Settings) -> None:
     assert after["counts"]["business_objects"] == 14
     assert after["manifest"]["content_hash"] == before["manifest"]["content_hash"]
     assert tables["dataset_name"] == "Uploaded dataset"
+
+
+def _edit(files: dict[str, str], name: str, change: Any) -> None:
+    header, *rows = files[name].splitlines()
+    columns = header.split(",")
+    parsed = [dict(zip(columns, row.split(","), strict=True)) for row in rows]
+    change(parsed)
+    files[name] = "\n".join([header, *(",".join(r[c] for c in columns) for r in parsed)]) + "\n"
+
+
+def _staging_rows(client: TestClient) -> int:
+    with client.app.state.context.engine.connect() as conn:
+        return int(conn.execute(sa.text("SELECT count(*) FROM ingestion_runs")).scalar_one())
+
+
+def test_unknown_status_and_duplicate_keys_are_validation_issues(client: TestClient) -> None:
+    files = _files("synthetic_sme")
+
+    def bad_status(rows: list[dict[str, str]]) -> None:
+        rows[0]["status"] = "teleported"
+
+    def duplicate(rows: list[dict[str, str]]) -> None:
+        rows[1]["order_number"] = rows[0]["order_number"]
+
+    _edit(files, "sales_orders", bad_status)
+    _edit(files, "purchase_orders", duplicate)
+    staged = _staging_rows(client)
+    body = client.post("/api/v1/data/import", json={"files": files}).json()
+    assert body["result"]["imported"] is False
+    reports = body["result"]["files"]
+    assert "teleported" in reports["sales_orders"]["issues"][0]["message"]
+    assert reports["purchase_orders"]["issues"][0]["code"] == "DUPLICATE_KEY"
+    assert _staging_rows(client) == staged  # a failed import leaves no staging rows
+    assert _order_count(client) == 550
+
+
+def test_order_number_shared_by_sales_and_purchases_is_rejected(client: TestClient) -> None:
+    files = _files("synthetic_sme")
+    first_sale = files["sales_orders"].splitlines()[1].split(",")[0]
+
+    def reuse(rows: list[dict[str, str]]) -> None:
+        rows[0]["order_number"] = first_sale
+
+    _edit(files, "purchase_orders", reuse)
+    staged = _staging_rows(client)
+    response = client.post("/api/v1/data/import", json={"files": files})
+    assert response.status_code == 422
+    assert "also used by sales_orders.csv" in response.json()["detail"]
+    assert _staging_rows(client) == staged
+    assert _order_count(client) == 550

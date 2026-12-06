@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -110,7 +111,10 @@ class McpToolServer:
         # Unlock exactly the skills of the exposed tools, so the executor's own skill check
         # still refuses anything outside the allowlist.
         self.active_skills = sorted({tag for spec in tools for tag in spec.skill_tags})
-        self._sessions: dict[int, _Session] = {}
+        # Keyed by the client session object itself, held weakly: an entry goes away with its
+        # session, and a new session can never inherit an old one's IDs (as ``id()`` could).
+        self._sessions: weakref.WeakKeyDictionary[Any, _Session] = weakref.WeakKeyDictionary()
+        self._default_session = _Session()
         self.server: Server[Any] = Server(
             SERVER_NAME,
             instructions=(
@@ -124,8 +128,13 @@ class McpToolServer:
         )
 
     def _session(self, ctx: ServerRequestContext[Any]) -> _Session:
-        key = id(getattr(ctx, "session", None) or self)
-        return self._sessions.setdefault(key, _Session())
+        client = getattr(ctx, "session", None)
+        if client is None:
+            return self._default_session
+        try:
+            return self._sessions.setdefault(client, _Session())
+        except TypeError:  # not weak-referenceable: one shared session rather than a leak
+            return self._default_session
 
     async def _list_tools(
         self, ctx: ServerRequestContext[Any], params: types.PaginatedRequestParams | None
@@ -157,7 +166,7 @@ class McpToolServer:
 
         session = session or _Session()
         ctx = ToolExecutionContext(
-            snapshot_id=self.context.base_manifest().snapshot_id,  # bound at call time
+            snapshot_id=self.context.follow_latest_import(),  # bound at call time
             agent_run_id=session.agent_run_id,
             conversation_id=session.conversation_id,
             channel="mcp",

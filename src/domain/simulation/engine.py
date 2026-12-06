@@ -89,6 +89,9 @@ class CapacityPool:
     def __init__(self, env: simpy.Environment, capacity: int) -> None:
         self.env = env
         self.capacity = capacity
+        # Capacity once every requested change has gone through. A reduction waits for busy
+        # workers to finish, so ``capacity`` lags; checks against the floor use this instead.
+        self.target_capacity = capacity
         self.capacity_hours = Decimal("0")
         self.last_change_hour = Decimal("0")
         self.tokens = simpy.Container(env, capacity=10_000, init=capacity)
@@ -386,14 +389,11 @@ def _apply_effect(
     record_id = bindings[alias].record_id
     value = _effect_value(effect, bindings)
     container = context.availability.get(record_id) if field_name == "quantity_available" else None
-    if effect.operation != "set" and container is not None:
+    if effect.operation == "decrease" and container is not None:
         amount = _decimal(value)
-        if effect.operation == "increase":
-            yield container.put(amount)
-        else:
-            if not effect.wait_if_insufficient and container.level < amount:
-                raise ValueError(f"insufficient value for {effect.target}")
-            yield container.get(amount, _priority(bindings))
+        if not effect.wait_if_insufficient and container.level < amount:
+            raise ValueError(f"insufficient value for {effect.target}")
+        yield container.get(amount, _priority(bindings))
     # Read the value only now: other orders may have changed it while this one waited.
     current = context.state.record(record_id).data.get(field_name)
     if effect.operation == "set":
@@ -403,6 +403,10 @@ def _apply_effect(
     else:
         updated = _decimal(current or 0) - _decimal(value)
     context.state.update(record_id, field_name, updated)
+    if effect.operation == "increase" and container is not None:
+        # Release stock only after the state shows it: a waiting order woken by this put
+        # subtracts from the state at once, which must never go below zero.
+        yield container.put(_decimal(value))
 
 
 def _priority(bindings: Mapping[str, StateRecord]) -> int:
@@ -466,7 +470,7 @@ def _duration_wait(
         return
     target = _path_value(bindings, cast(str, duration.field))
     if isinstance(target, str):
-        target = datetime.fromisoformat(target)
+        target = parse_datetime(target)  # a date without a time zone is UTC, as everywhere
     if not isinstance(target, datetime):
         raise ValueError(f"until_field does not contain a datetime: {duration.field}")
     while True:
@@ -607,17 +611,28 @@ def _run_workflow(
         )
 
 
+def _until_effective(
+    context: RunContext, event: ScenarioEvent
+) -> Generator[simpy.Event, None, None]:
+    """Wait for the event's day. A day-0 event applies at once, before any order moves."""
+
+    if event.effective_day > 0:
+        yield context.env.timeout(float(event.effective_day * Decimal("24")))
+
+
 def _apply_capacity_change(
     context: RunContext, event: ScenarioEvent
 ) -> Generator[simpy.Event, None, None]:
-    yield context.env.timeout(float(event.effective_day * Decimal("24")))
+    yield from _until_effective(context, event)
     resource_type = str(event.payload["resource_type"])
     delta = int(event.payload["capacity_delta"])
     if resource_type not in context.pools:
         raise ValueError(f"unknown resource type: {resource_type}")
-    if context.pools[resource_type].capacity + delta < 1:
+    pool = context.pools[resource_type]
+    if pool.target_capacity + delta < 1:  # counts reductions still waiting for workers
         raise ValueError("resource capacity cannot fall below one")
-    yield context.env.process(context.pools[resource_type].change(delta))
+    pool.target_capacity += delta
+    yield from pool.change(delta)
     context.record_system(
         "resource_capacity_changed",
         resource_type,
@@ -630,7 +645,7 @@ def _apply_capacity_change(
 def _apply_inventory_replenishment(
     context: RunContext, event: ScenarioEvent
 ) -> Generator[simpy.Event, None, None]:
-    yield context.env.timeout(float(event.effective_day * Decimal("24")))
+    yield from _until_effective(context, event)
     sku = str(event.payload["sku"]).strip()
     quantity = _decimal(event.payload["quantity"])
     try:
@@ -716,7 +731,7 @@ def _set_definition_override(context: RunContext, event: ScenarioEvent) -> None:
 def _apply_delivery_adjustment(
     context: RunContext, event: ScenarioEvent
 ) -> Generator[simpy.Event, None, None]:
-    yield context.env.timeout(float(event.effective_day * Decimal("24")))
+    yield from _until_effective(context, event)
     candidates = sorted(
         (
             record
@@ -1184,9 +1199,8 @@ def run_simulation(
             if event.effective_day == 0:
                 _set_definition_override(context, event)
 
-    for definition, subject, start in starts:
-        env.process(_run_workflow(context, definition, subject.record_id, start))
-
+    # Events go first: SimPy starts processes in the order they are created, so a day-0
+    # replenishment, delay or capacity change is in place before any existing order moves.
     arrivals: list[tuple[ScenarioEvent, int]] = []
     for event in events:
         if event.event_type == "resource_capacity_changed":
@@ -1200,6 +1214,9 @@ def run_simulation(
                 env.process(_apply_definition_override(context, event))
         elif event.event_type == "order_arrival":
             arrivals.append((event, len(arrivals) + 1))
+    for definition, subject, start in starts:
+        env.process(_run_workflow(context, definition, subject.record_id, start))
+
     # Orders arriving at the same time start highest priority first, so they also reach each
     # shared step (and the stock gate) first, as in the operating model.
     arrivals.sort(

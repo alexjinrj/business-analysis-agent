@@ -122,3 +122,20 @@ def test_snapshot_is_canonical_and_detached(
     assert isinstance(bundle.records, tuple)
     with pytest.raises(ValidationError):
         bundle.records[0].data = {}  # type: ignore[misc]
+
+
+def test_snapshot_watermark_is_the_latest_included_event(
+    importer: CsvImporter, demo_path: Path
+) -> None:
+    seed(importer, demo_path)
+    store = SnapshotStore(importer.engine)
+    as_of = store.latest_business_timestamp()
+    meta = store.create_snapshot(as_of)
+    with Session(importer.engine) as session:
+        events = session.scalars(select(BusinessEventRow)).all()
+    included = [e for e in events if e.business_timestamp <= as_of.replace(tzinfo=None)]
+    newest = max(included, key=lambda e: (e.business_timestamp, e.id))
+    assert meta.source_event_watermark == newest.id
+    # the returned manifest is the stored one, and reading it does not load the records
+    assert store.load_manifest(meta.snapshot_id) == meta
+    assert store.create_snapshot(as_of) == meta  # idempotent

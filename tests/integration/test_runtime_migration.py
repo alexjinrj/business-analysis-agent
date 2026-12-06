@@ -82,3 +82,15 @@ def test_audit_key_migration_preserves_rows(tmp_path: Path) -> None:
         )
     finally:
         engine.dispose()
+
+
+def test_database_stamped_at_a_removed_revision_still_upgrades(tmp_path: Path) -> None:
+    """0005-0007 (CRM, workbench) were removed from the code; databases may still be there."""
+
+    root = Path(__file__).parents[2]
+    config = Config(str(root / "src/db/alembic.ini"))
+    config.set_main_option("script_location", str(root / "src/db/migrations"))
+    config.set_main_option("sqlalchemy.url", sqlite_url(tmp_path / "old.db"))
+    command.upgrade(config, "0004_agent_runs")
+    command.stamp(config, "0007_workbench_items")
+    command.upgrade(config, "head")  # failed with "Can't locate revision" before

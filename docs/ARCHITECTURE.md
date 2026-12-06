@@ -92,6 +92,11 @@ not in the caller.
   stops with an "inconsistent data" error. The reservation is part of the day-0
   checkpoint's changes, so every checkpoint replays from the snapshot.
 - Stock is one position per SKU, summed over warehouses, as in the operating model.
+- Scenario events dated day 0 (replenishment, supplier delay, capacity change) take effect
+  before any order moves. A capacity cut that would leave fewer than one worker, counting
+  cuts still waiting for busy workers, stops the run with an error.
+- A session always runs on the snapshot it was created from, also after a newer dataset is
+  imported; a comparison needs two sessions of the same snapshot.
 - Runs use the process definitions the app loaded (`BC_CONFIG_DIR`). A run is deterministic
   in its inputs; `SimulationService` keeps recent results in memory, so repeating a run or
   comparing again does not simulate twice.

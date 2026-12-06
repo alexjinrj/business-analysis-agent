@@ -1,8 +1,8 @@
 """CSV files → business tables: the only code that writes the company's data.
 
 ``CsvImporter.import_dataset`` replaces the whole dataset from 8 files, all or nothing:
-map columns → validate every file (``csv_validation``) → stage ingestion runs →
-one transaction clears the business tables and commits every row with lineage.
+map columns → validate every file and the files against each other, in memory →
+one transaction stages the files, clears the business tables and commits every row with lineage.
 The same transaction records a ``dataset_imports`` row (which dataset is loaded), so the label
 survives a restart. ``seed_dataset`` loads a demo dataset into an empty database on first start;
 ``import_demo_dataset`` switches to one.
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 from db.ingest.contract import DATASET_FILE_ORDER
 from db.ingest.csv_validation import (
     SourceInspection,
+    ValidationIssue,
     ValidationReport,
     inspect_csv,
     parse_and_validate,
@@ -71,70 +72,54 @@ class CsvImporter:
     def inspect_csv(self, path: str | Path) -> SourceInspection:
         return inspect_csv(path)
 
-    def validate_csv(
+    def _stage(
         self,
-        path: str | Path,
-        source_type: str,
+        session: Session,
+        path: Path,
+        inspection: SourceInspection,
+        report: ValidationReport,
         mapping_version: str,
-        *,
-        field_mapping: dict[str, str] | None = None,
-        default_data_origin: str = "source",
-        default_business_timestamp: str | None = None,
-        batch_id: str | None = None,
-    ) -> tuple[str, ValidationReport]:
-        """Stage one file as an ingestion run (no business-table writes)."""
+        batch_id: str,
+    ) -> IngestionRunRow:
+        """Record one validated file as an ingestion run (its lineage), in the import's
+        transaction: a failed import leaves no staging rows behind."""
 
-        inspection = inspect_csv(path)
-        report = parse_and_validate(
-            path,
-            source_type,
-            mapping_version,
-            field_mapping=field_mapping,
-            default_data_origin=default_data_origin,
-            default_business_timestamp=default_business_timestamp,
-        )
-        now = datetime.now(UTC)
+        now = to_storage_time(datetime.now(UTC))
         source_file_id = stable_id("source-file", inspection.sha256)
-        run_id = stable_id(
-            "ingestion-run",
-            inspection.sha256,
-            source_type,
-            mapping_version,
-            canonical_hash(report.rows),
-            *((batch_id,) if batch_id else ()),
+        if session.get(SourceFileRow, source_file_id) is None:
+            session.add(
+                SourceFileRow(
+                    id=source_file_id,
+                    source_system=self.source_system,
+                    file_name=path.name,
+                    sha256=inspection.sha256,
+                    row_count=inspection.row_count,
+                    created_at=now,
+                )
+            )
+            session.flush()  # the run below references it
+        run = IngestionRunRow(
+            id=stable_id(
+                "ingestion-run",
+                inspection.sha256,
+                report.source_type,
+                mapping_version,
+                canonical_hash(report.rows),
+                batch_id,
+            ),
+            source_file_id=source_file_id,
+            source_type=report.source_type,
+            mapping_version=mapping_version,
+            validation_status="validated",
+            validation_report=json.loads(canonical_json(report.model_dump(exclude={"rows"}))),
+            staged_rows=json.loads(canonical_json(report.rows)),
+            idempotency_key=None,
+            created_at=now,
+            committed_at=None,
         )
-        with Session(self.engine) as session, session.begin():
-            source = session.get(SourceFileRow, source_file_id)
-            if source is None:
-                session.add(
-                    SourceFileRow(
-                        id=source_file_id,
-                        source_system=self.source_system,
-                        file_name=Path(path).name,
-                        sha256=inspection.sha256,
-                        row_count=inspection.row_count,
-                        created_at=to_storage_time(now),
-                    )
-                )
-            run = session.get(IngestionRunRow, run_id)
-            serialized_rows = json.loads(canonical_json(report.rows))
-            serialized_report = json.loads(canonical_json(report.model_dump(exclude={"rows"})))
-            if run is None:
-                session.add(
-                    IngestionRunRow(
-                        id=run_id,
-                        source_file_id=source_file_id,
-                        source_type=source_type,
-                        mapping_version=mapping_version,
-                        validation_status="validated" if report.valid else "rejected",
-                        validation_report=serialized_report,
-                        staged_rows=serialized_rows,
-                        idempotency_key=None,
-                        created_at=to_storage_time(now),
-                        committed_at=None,
-                    )
-                )
-        return run_id, report
+        session.add(run)
+        session.flush()
+        return run
 
     def import_dataset(
         self,
@@ -148,11 +133,12 @@ class CsvImporter:
     ) -> dict[str, Any]:
         """Replace the whole business dataset with 8 CSV files, all or nothing.
 
-        1. Every file is mapped and validated first; if any is invalid nothing is written.
-        2. One transaction clears the business tables, commits all 8 files in order and
-           records the import (``manifest`` describes the dataset; ``manifest["dataset"]`` is
-           its display name). A cross-file problem (e.g. an order for an unknown SKU) rolls
-           everything back.
+        1. Every file is mapped and validated in memory; an invalid file returns
+           ``imported: False`` with its issues. Then the files are checked against each other
+           (known SKUs, customers and suppliers; order numbers unique across sales and
+           purchases); a problem there raises ``ValueError``. Either way nothing is written.
+        2. One transaction stages the 8 files, clears the business tables, commits every row
+           with lineage and records the import (``manifest["dataset"]`` is its display name).
         """
 
         missing = [name for name in DATASET_FILE_ORDER if name not in files]
@@ -163,37 +149,56 @@ class CsvImporter:
             )
 
         batch_id = str(uuid.uuid4())
-        runs: dict[str, str] = {}
+        inspections: dict[str, SourceInspection] = {}
+        validations: dict[str, ValidationReport] = {}
         report: dict[str, Any] = {}
         for name in DATASET_FILE_ORDER:
             inspection = inspect_csv(files[name])
             mapping = resolve_field_mapping(
                 inspection.columns, name, (field_mappings or {}).get(name)
             )
-            run_id, validation = self.validate_csv(
+            inspections[name] = inspection
+            validations[name] = parse_and_validate(
                 files[name],
                 name,
                 mapping_version,
                 field_mapping=mapping,
                 default_data_origin=default_data_origin,
                 default_business_timestamp=default_business_timestamp,
-                batch_id=batch_id,
             )
-            runs[name] = run_id
             report[name] = {
-                "valid": validation.valid,
-                "row_count": validation.row_count,
-                "issues": [issue.model_dump(mode="json") for issue in validation.issues[:20]],
+                "valid": validations[name].valid,
+                "row_count": validations[name].row_count,
+                "issues": [
+                    issue.model_dump(mode="json") for issue in validations[name].issues[:20]
+                ],
                 "ignored_columns": sorted(set(inspection.columns) - set(mapping.values())),
             }
         if not all(item["valid"] for item in report.values()):
             return {"imported": False, "batch_id": batch_id, "files": report}
+        rows = {name: validation.rows for name, validation in validations.items()}
+        problems = [
+            f"{name}.csv row {issue.row_number}: {issue.message}"
+            for name, issues in cross_file_issues(rows).items()
+            for issue in issues
+        ]
+        if problems:  # a ValueError, as before: the API answers 422 with this text
+            more = f" (and {len(problems) - 5} more)" if len(problems) > 5 else ""
+            raise ValueError("; ".join(problems[:5]) + more)
 
         with Session(self.engine) as session, session.begin():
             for table in BUSINESS_TABLES_CHILD_FIRST:
                 session.execute(delete(table))
             for name in DATASET_FILE_ORDER:
-                self._commit_run(session, runs[name], f"dataset:{batch_id}:{name}")
+                run = self._stage(
+                    session,
+                    Path(files[name]),
+                    inspections[name],
+                    validations[name],
+                    mapping_version,
+                    batch_id,
+                )
+                self._commit_run(session, run, f"dataset:{batch_id}:{name}")
             record = dict(manifest or {})
             session.add(
                 DatasetImportRow(
@@ -207,21 +212,7 @@ class CsvImporter:
             )
         return {"imported": True, "batch_id": batch_id, "files": report}
 
-    def _commit_run(
-        self, session: Session, validated_run_id: str, idempotency_key: str
-    ) -> dict[str, Any]:
-        existing = session.scalar(
-            select(IngestionRunRow).where(IngestionRunRow.idempotency_key == idempotency_key)
-        )
-        if existing is not None:
-            return {"ingestion_run_id": existing.id, "committed": False, "duplicate": True}
-        run = session.get(IngestionRunRow, validated_run_id)
-        if run is None:
-            raise ValueError("ingestion run does not exist")
-        if run.validation_status != "validated":
-            raise ValueError("only a fully validated ingestion may be committed")
-        if run.committed_at is not None:
-            return {"ingestion_run_id": run.id, "committed": False, "duplicate": True}
+    def _commit_run(self, session: Session, run: IngestionRunRow, idempotency_key: str) -> None:
         source = session.get(SourceFileRow, run.source_file_id)
         if source is None:
             raise RuntimeError("source file lineage is missing")
@@ -231,12 +222,6 @@ class CsvImporter:
         run.idempotency_key = idempotency_key
         run.validation_status = "committed"
         run.committed_at = to_storage_time(now)
-        return {
-            "ingestion_run_id": run.id,
-            "committed": True,
-            "duplicate": False,
-            "row_count": len(run.staged_rows),
-        }
 
     def _lineage(
         self, run: IngestionRunRow, source: SourceFileRow, row: dict[str, Any], now: datetime
@@ -318,7 +303,7 @@ class CsvImporter:
                 )
             )
         elif kind == "inventory":
-            item_id = self._require_item(session, row["sku"])
+            item_id = stable_id("item", row["sku"])  # references were checked before writing
             object_id = stable_id("inventory", row["sku"], row["warehouse"])
             session.add(
                 InventoryPositionRow(
@@ -349,12 +334,6 @@ class CsvImporter:
         else:
             raise ValueError(f"unsupported source type: {kind}")
 
-    def _require_item(self, session: Session, sku: str) -> str:
-        item_id = session.scalar(select(ItemRow.id).where(ItemRow.sku == sku))
-        if item_id is None:
-            raise ValueError(f"unknown SKU: {sku}")
-        return item_id
-
     def _commit_order(
         self,
         session: Session,
@@ -364,28 +343,14 @@ class CsvImporter:
         now: datetime,
     ) -> None:
         is_sales = run.source_type == "sales_orders"
-        party_column = "customer_number" if is_sales else "supplier_number"
-        if is_sales:
-            party_id = session.scalar(
-                select(CustomerRow.id).where(CustomerRow.customer_number == row[party_column])
-            )
-        else:
-            party_id = session.scalar(
-                select(SupplierRow.id).where(SupplierRow.supplier_number == row[party_column])
-            )
-        if party_id is None:
-            raise ValueError(f"unknown party: {row[party_column]}")
-        self._require_item(session, row["sku"])
         object_type = "sales_order" if is_sales else "purchase_order"
         process_id = "order_to_cash" if is_sales else "procure_to_pay"
         price_field = "unit_price" if is_sales else "unit_cost"
         object_id = stable_id(object_type, row["order_number"])
         quantity = Decimal(row["quantity"])
         amount = quantity * Decimal(row[price_field])
-        status = row["status"]
+        status = row["status"]  # validated against the status list
         node_map = status_to_node(is_sales=is_sales)
-        if status not in node_map:
-            raise ValueError(f"unsupported {object_type} status: {status!r}")
         session.add(
             BusinessObjectRow(
                 id=object_id,
@@ -429,6 +394,54 @@ class CsvImporter:
                 **self._lineage(run, source, row, now),
             )
         )
+
+
+def cross_file_issues(
+    rows: Mapping[str, Sequence[dict[str, Any]]],
+) -> dict[str, list[ValidationIssue]]:
+    """Problems between files: references to unknown SKUs, customers or suppliers, and order
+    numbers used by both a sales and a purchase order (they share one business-object key)."""
+
+    known = {
+        "sku": ({str(r["sku"]) for r in rows["items"]}, "items"),
+        "customer_number": ({str(r["customer_number"]) for r in rows["customers"]}, "customers"),
+        "supplier_number": ({str(r["supplier_number"]) for r in rows["suppliers"]}, "suppliers"),
+    }
+    references = {
+        "inventory": ("sku",),
+        "sales_orders": ("customer_number", "sku"),
+        "purchase_orders": ("supplier_number", "sku"),
+    }
+    issues: dict[str, list[ValidationIssue]] = {}
+    for name, fields in references.items():
+        for row_number, row in enumerate(rows[name], start=2):
+            for field in fields:
+                values, source = known[field]
+                if str(row[field]) not in values:
+                    issues.setdefault(name, []).append(
+                        ValidationIssue(
+                            row_number=row_number,
+                            field=field,
+                            code="UNKNOWN_REFERENCE",
+                            message=f"{field} {row[field]!r} is not in {source}.csv",
+                        )
+                    )
+    sales_rows = {str(r["order_number"]): n for n, r in enumerate(rows["sales_orders"], start=2)}
+    for row_number, row in enumerate(rows["purchase_orders"], start=2):
+        number = str(row["order_number"])
+        if number in sales_rows:
+            issues.setdefault("purchase_orders", []).append(
+                ValidationIssue(
+                    row_number=row_number,
+                    field="order_number",
+                    code="DUPLICATE_KEY",
+                    message=(
+                        f"order_number {number!r} is also used by sales_orders.csv row "
+                        f"{sales_rows[number]}"
+                    ),
+                )
+            )
+    return issues
 
 
 def dataset_files(data_dir: Path) -> dict[str, Path]:

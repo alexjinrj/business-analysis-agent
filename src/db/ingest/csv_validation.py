@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict
 
 from db.ingest.contract import SOURCE_TYPES
+from domain.process.order_status import status_to_node
 
 # These fields belong to ingestion lineage rather than the user's business table.
 # They may still be supplied, but the importer can generate them deterministically.
@@ -22,6 +23,19 @@ IMPORT_TIME_FIELDS = {
     "items",
     "inventory",
     "opening_balances",
+}
+
+
+# Columns that identify one row of each file; a second row with the same key is rejected.
+UNIQUE_KEYS: dict[str, tuple[str, ...]] = {
+    "customers": ("customer_number",),
+    "suppliers": ("supplier_number",),
+    "items": ("sku",),
+    "resources": ("resource_type", "node_id"),
+    "inventory": ("sku", "warehouse"),
+    "opening_balances": ("account_code",),
+    "sales_orders": ("order_number",),
+    "purchase_orders": ("order_number",),
 }
 
 
@@ -54,6 +68,10 @@ class ValidationReport(ReadModel):
     valid_row_count: int
     issues: tuple[ValidationIssue, ...]
     rows: tuple[dict[str, Any], ...]
+
+
+class DuplicateRow(ValueError):
+    """A row whose key, or source_record_id, an earlier row of the same file already used."""
 
 
 def _file_hash(path: Path) -> str:
@@ -216,6 +234,10 @@ def _validate_row(source_type: str, row: dict[str, str]) -> dict[str, Any]:
             raise ValueError("priority must be zero or greater")
     if row.get("data_origin") not in {"source", "derived", "synthetic"}:
         raise ValueError("data_origin must be source, derived, or synthetic")
+    if source_type in {"sales_orders", "purchase_orders"}:
+        allowed = status_to_node(is_sales=source_type == "sales_orders")
+        if row["status"] not in allowed:
+            raise ValueError(f"status {row['status']!r} is not one of {sorted(allowed)}")
     if (
         source_type in {"sales_orders", "purchase_orders"}
         and parsed["due_date"] < parsed["order_date"]
@@ -242,6 +264,8 @@ def parse_and_validate(
     csv_path = Path(path)
     issues: list[ValidationIssue] = []
     parsed_rows: list[dict[str, Any]] = []
+    first_row_of_key: dict[tuple[str, ...], int] = {}
+    first_row_of_record: dict[str, int] = {}
     with csv_path.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
         actual = tuple(reader.fieldnames or ())
@@ -287,7 +311,31 @@ def parse_and_validate(
                 ]
                 if missing_values:
                     raise ValueError(f"required values are empty: {missing_values}")
-                parsed_rows.append(_validate_row(source_type, canonical))
+                parsed = _validate_row(source_type, canonical)
+                key = tuple(str(parsed.get(name, "")) for name in UNIQUE_KEYS[source_type])
+                if key in first_row_of_key:
+                    raise DuplicateRow(
+                        f"duplicate {'/'.join(UNIQUE_KEYS[source_type])} {'/'.join(key)!r} "
+                        f"(first on row {first_row_of_key[key]})"
+                    )
+                record_id = str(parsed["source_record_id"])
+                if record_id in first_row_of_record:
+                    raise DuplicateRow(
+                        f"duplicate source_record_id {record_id!r} "
+                        f"(first on row {first_row_of_record[record_id]})"
+                    )
+                first_row_of_key[key] = row_number
+                first_row_of_record[record_id] = row_number
+                parsed_rows.append(parsed)
+            except DuplicateRow as exc:
+                issues.append(
+                    ValidationIssue(
+                        row_number=row_number,
+                        field="row",
+                        code="DUPLICATE_KEY",
+                        message=str(exc),
+                    )
+                )
             except (ValueError, InvalidOperation) as exc:
                 issues.append(
                     ValidationIssue(
@@ -297,7 +345,7 @@ def parse_and_validate(
                         message=str(exc),
                     )
                 )
-    total = len(parsed_rows) + sum(issue.code == "INVALID_ROW" for issue in issues)
+    total = len(parsed_rows) + sum(issue.row_number > 1 for issue in issues)
     return ValidationReport(
         source_type=source_type,
         mapping_version=mapping_version,

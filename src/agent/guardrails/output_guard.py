@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -53,6 +54,8 @@ def verify_tool_evidence(
 def _collect_evidence_numbers(value: Any, out: list[Decimal]) -> None:
     if isinstance(value, bool):
         return
+    if isinstance(value, float) and not math.isfinite(value):
+        return  # NaN breaks comparisons; infinity would make every number "within tolerance"
     if isinstance(value, (int, float)):
         out.append(Decimal(str(value)))
     elif isinstance(value, str):

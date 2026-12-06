@@ -255,3 +255,65 @@ def test_stream_disconnect_sets_cancel_event_and_aborts_rounds(client: TestClien
     finally:
         _ = barrier
         runtime.llm_client = orig
+
+
+def test_thinking_text_before_tool_calls_is_reset_and_rounds_are_counted(
+    client: TestClient,
+) -> None:
+    class _ThinkThenCall:
+        model = "scripted"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, messages: Any, tools: Any) -> dict[str, Any]:
+            raise AssertionError("streaming path expected")
+
+        def stream_complete(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]],
+            on_token: Callable[[str], None] | None = None,
+            on_reset: Callable[[str], None] | None = None,
+            cancel_event: Event | None = None,
+        ) -> dict[str, Any]:
+            self.calls += 1
+            text = "Let me check the snapshot." if self.calls == 1 else "All good."
+            if on_token is not None:
+                on_token(text)
+            reply: dict[str, Any] = {"role": "assistant", "content": text}  # no _usage at all
+            if self.calls == 1:
+                reply["tool_calls"] = [
+                    {
+                        "id": "c-1",
+                        "type": "function",
+                        "function": {"name": "inspect_snapshot", "arguments": "{}"},
+                    }
+                ]
+            return reply
+
+    runtime = client.app.state.runtime
+    orig = runtime.llm_client
+    runtime.llm_client = _ThinkThenCall()
+    try:
+        with client.stream("POST", "/api/assistant/stream", json={"message": "Hi"}) as response:
+            events = _parse_sse("".join(response.iter_text()))
+    finally:
+        runtime.llm_client = orig
+
+    kinds = [
+        (e["type"], e.get("reason"))
+        for e in events
+        if e["type"] in {"token", "stream_reset", "tool_start"}
+    ]
+    assert kinds[:3] == [("token", None), ("stream_reset", "tool_calls"), ("tool_start", None)]
+    payload = events[-1]["payload"]
+    assert payload["reply"] == "All good."
+    assert payload["observability"]["model_round_count"] == 2
+
+
+def test_finished_turns_leave_no_per_conversation_state(client: TestClient) -> None:
+    runtime = client.app.state.runtime
+    for _ in range(3):  # each request without conversation_id starts a new conversation
+        client.post("/api/assistant", json={"message": "Hi"})
+    assert runtime._active_conversations == set()

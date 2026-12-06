@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -153,3 +155,27 @@ def test_event_quantity_precision_is_validated(client: TestClient) -> None:
     )
     assert response.status_code == 422
     assert "4 decimal places" in response.text
+
+
+def test_session_runs_on_its_own_snapshot_after_a_new_one_is_published(
+    client: TestClient,
+) -> None:
+    old = _session(client, "Before the import")
+    current = client.app.state.context
+    newer = current.snapshots.create_snapshot(
+        current.snapshots.latest_business_timestamp() - timedelta(days=1)
+    )
+    current.base_snapshot_id = newer.snapshot_id  # a different snapshot is now the base
+    payload = {"horizon_days": 5, "random_seed": 1}
+    response = client.post(f"/api/sessions/{old}/run", json=payload)
+    assert response.status_code == 200, response.text
+    fresh = _session(client, "After the import")
+    compare = client.post(
+        "/api/compare",
+        json={
+            "baseline": {"session_id": old, **payload},
+            "alternative": {"session_id": fresh, **payload},
+        },
+    )
+    assert compare.status_code == 422
+    assert "same snapshot" in compare.json()["detail"]

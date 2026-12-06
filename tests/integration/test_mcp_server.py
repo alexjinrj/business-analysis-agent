@@ -21,6 +21,7 @@ from api.context import DemoContext
 from api.mcp_server import McpToolServer, build_mcp_server, select_tools
 from api.runtime import build_executor
 from api.settings import Settings
+from db.ingest.importer import import_demo_dataset
 
 DEMO_DIR = Path(__file__).parents[2] / "datasets/adventureworks_demo"
 SKU, SUPPLIER = "TI-M823", "SPORTFA0001"
@@ -164,3 +165,32 @@ def test_allowlist_env(context: DemoContext) -> None:
     assert server.active_skills == ["core", "scenario-simulation"]
     with pytest.raises(ValueError, match="unknown tools"):
         select_tools(executor, {"BC_MCP_TOOLS": "inspect_snapshot,no_such_tool"})
+
+
+def test_mcp_follows_an_import_made_by_another_process(tmp_path: Path) -> None:
+    settings = Settings(db_path=tmp_path / "s.db", host="127.0.0.1", host_port=0,
+                        demo_data_dir=DEMO_DIR)
+    mcp_side = DemoContext.bootstrap(settings)
+    web_side = DemoContext.bootstrap(settings)  # same database, another "process"
+    before = mcp_side.base_snapshot_id
+    import_demo_dataset(web_side.engine, DEMO_DIR.parent / "northwind_mini")
+    web_side.refresh_base_snapshot()
+    server = build_mcp_server(mcp_side, env={})
+    _, body = _call(server, "inspect_snapshot", {})
+    assert body["snapshot_id"] == web_side.base_snapshot_id != before
+
+
+def test_each_client_session_gets_its_own_ids(server: McpToolServer) -> None:
+    class _Ctx:
+        def __init__(self) -> None:
+            self.session = type("ClientSession", (), {})()
+
+    first, second = _Ctx(), _Ctx()
+    a, b = server._session(first), server._session(second)  # type: ignore[arg-type]
+    assert a.conversation_id != b.conversation_id
+    assert server._session(first) is a  # type: ignore[arg-type]
+    del first
+    import gc
+
+    gc.collect()
+    assert len(server._sessions) <= 1  # the closed session's entry is gone

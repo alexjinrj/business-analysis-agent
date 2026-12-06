@@ -7,11 +7,13 @@ import → analyse; "what if" changes happen only inside a simulation, on a copy
 `CsvImporter.import_dataset(...)` (`src/db/ingest/importer.py`) is the single entry point:
 
 ```text
-for each of the 8 files: inspect -> resolve fields -> validate all rows
-if any file is invalid: stop, nothing is written
-else, in ONE transaction: clear the business tables -> commit the 8 files in order
-                          -> record the import in dataset_imports
-                          (a cross-file problem, e.g. an order for an unknown SKU, rolls back all)
+for each of the 8 files: inspect -> resolve fields -> validate all rows in memory
+                         (types, allowed order statuses, no duplicate key or source_record_id)
+if any file is invalid: stop, nothing is written (imported: false + issues)
+check the files against each other: known SKUs / customers / suppliers, and no order number
+                         used by both a sales and a purchase order; a problem: stop (422)
+else, in ONE transaction: stage the 8 files (ingestion runs) -> clear the business tables
+                          -> commit the 8 files in order -> record the import in dataset_imports
 then: publish a new immutable DataSnapshot
 ```
 
@@ -75,7 +77,8 @@ POST /api/v1/data/import/demo    {"dataset": "adventureworks_demo" | "synthetic_
 
 Both endpoints return `{"result": {...per-file report...}, "snapshot": {...} | null}`. A missing or
 unknown file name is a 422; an invalid file returns `imported: false` with the issues and changes
-nothing.
+nothing; a problem between files (an unknown SKU, an order number used twice) is a 422 naming
+the rows, and changes nothing either.
 
 Authorization: if the backend-only `BC_UPLOAD_TOKEN` environment variable is set, the request must
 carry a matching `X-Upload-Token` header. If it is not set, imports are allowed only when the

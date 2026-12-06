@@ -43,12 +43,16 @@ def _serialize(session: SimulationSession) -> dict[str, Any]:
 
 
 def _run_spec(context: DemoContext, spec: RunSpec) -> tuple[SimulationRunResult, bool]:
-    """Run one session on the current frozen snapshot; also report whether it stayed unchanged.
+    """Run one session on the snapshot it was created from; also report whether that snapshot
+    stayed unchanged.
 
-    The simulator only ever receives the ``DataSnapshot`` object, never a database handle.
+    A session is bound to its snapshot, so it still runs after a newer dataset was imported,
+    and a comparison's two runs always see the same data. The simulator only ever receives
+    the ``DataSnapshot`` object, never a database handle.
     """
 
-    snapshot = context.base_snapshot()
+    session = context.simulations.get_session(spec.session_id)
+    snapshot = context.load_snapshot(session.base_snapshot_id)
     before = snapshot_fingerprint(snapshot)
     result = context.simulations.run_session(
         spec.session_id,
@@ -205,10 +209,14 @@ def compare(
 
     # Step 1: Verify both sessions exist before launching SimPy runs.
     try:
-        context.simulations.get_session(request.baseline.session_id)
-        context.simulations.get_session(request.alternative.session_id)
+        base = context.simulations.get_session(request.baseline.session_id)
+        alt = context.simulations.get_session(request.alternative.session_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if base.base_snapshot_id != alt.base_snapshot_id:
+        raise HTTPException(
+            status_code=422, detail="Both sessions must start from the same snapshot."
+        )
 
     # Step 2: Execute both detached simulation runs and compute deterministic metric deltas.
     try:

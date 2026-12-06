@@ -5,13 +5,16 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from threading import Event
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Any, Literal, Protocol
 from urllib.parse import urlparse
+from uuid import uuid4
 
 import httpx
 import openai
@@ -38,7 +41,24 @@ LLM_MAX_RETRIES = 2
 # a long investigation used all of it on reasoning and returned an empty answer.
 DEFAULT_LLM_MAX_OUTPUT_TOKENS = 8192
 
+# A request may wait at most until the turn's deadline (but always gets this long, so a
+# wrap-up answer can still be written after the deadline passed). Without this, a turn whose
+# client disconnected could hold its concurrency slot for timeout x (1 + retries).
+MIN_REQUEST_SECONDS = 15.0
+_REQUEST_DEADLINE: ContextVar[float | None] = ContextVar("llm_request_deadline", default=None)
+
 logger = logging.getLogger("business_coordinator.llm")
+
+
+@contextmanager
+def request_deadline(deadline_monotonic: float | None) -> Iterator[None]:
+    """Bound LLM requests made in this block by a ``time.monotonic()`` deadline."""
+
+    token = _REQUEST_DEADLINE.set(deadline_monotonic)
+    try:
+        yield
+    finally:
+        _REQUEST_DEADLINE.reset(token)
 
 
 class LLMError(RuntimeError):
@@ -150,6 +170,10 @@ def _extract_text_content(raw_content: Any) -> str:
     return ""
 
 
+def _dump_args(args: Any) -> str:
+    return json.dumps(args or {}, ensure_ascii=False)
+
+
 def _format_ai_message(ai_message: BaseMessage) -> dict[str, Any]:
     """Convert an AIMessage or accumulated AIMessageChunk into OpenAI-style dict."""
 
@@ -157,19 +181,35 @@ def _format_ai_message(ai_message: BaseMessage) -> dict[str, Any]:
     if not isinstance(ai_message, AIMessage):
         raise LLMError("Invalid assistant message from LLM")
 
-    # Step 2: Normalize parsed tool calls into OpenAI function-call schema.
-    formatted_calls: list[dict[str, Any]] = []
-    for call in ai_message.tool_calls:
-        formatted_calls.append(
-            {
-                "id": str(call.get("id") or ""),
-                "type": "function",
-                "function": {
-                    "name": str(call.get("name") or ""),
-                    "arguments": json.dumps(call.get("args") or {}, ensure_ascii=False),
-                },
-            }
-        )
+    # Step 2: Normalize tool calls into OpenAI function-call schema, keeping the raw argument
+    # text. A streamed chunk's parsed ``tool_calls`` come from a lenient partial-JSON parser
+    # that turns truncated arguments into a shorter valid object (a cut-off field silently
+    # takes its default); calls whose JSON failed to parse are in ``invalid_tool_calls``.
+    # Either way the executor must see the text as sent, so it answers INVALID_ARGUMENTS and
+    # the model can correct itself.
+    raw_calls: list[tuple[Any, Any, Any]] = []
+    if isinstance(ai_message, AIMessageChunk) and ai_message.tool_call_chunks:
+        raw_calls = [
+            (chunk.get("id"), chunk.get("name"), chunk.get("args") or "{}")
+            for chunk in ai_message.tool_call_chunks
+        ]
+    else:
+        raw_calls = [
+            (call.get("id"), call.get("name"), _dump_args(call.get("args")))
+            for call in ai_message.tool_calls
+        ]
+        raw_calls += [
+            (call.get("id"), call.get("name"), call.get("args") or "null")
+            for call in ai_message.invalid_tool_calls
+        ]
+    formatted_calls: list[dict[str, Any]] = [
+        {
+            "id": str(call_id or f"call_{uuid4().hex[:24]}"),
+            "type": "function",
+            "function": {"name": str(name or ""), "arguments": str(arguments)},
+        }
+        for call_id, name, arguments in raw_calls
+    ]
 
     # Step 3: Preserve text content (returning None for pure tool-call turns when blank).
     raw_content = ai_message.content
@@ -234,7 +274,18 @@ class OpenAIClient:
             max_retries=LLM_MAX_RETRIES,
             max_completion_tokens=max_output_tokens,
             http_client=self._http_client,
+            # With a custom http_client LangChain leaves this off, and streamed replies then
+            # carry no token usage at all.
+            stream_usage=True,
         )
+        self.min_request_seconds = MIN_REQUEST_SECONDS
+
+    def _request_timeout(self) -> float:
+        deadline = _REQUEST_DEADLINE.get()
+        if deadline is None:
+            return self.timeout_seconds
+        remaining = deadline - monotonic()
+        return max(self.min_request_seconds, min(self.timeout_seconds, remaining))
 
     def health_check(self, *, timeout_seconds: float = 5.0) -> LLMHealthStatus:
         """Probe GET /models without spending tokens to verify key & endpoint reachability."""
@@ -325,7 +376,7 @@ class OpenAIClient:
         runnable = self._chat_model.bind_tools(tools) if tools else self._chat_model
         lc_messages = _to_langchain_messages(messages)
         try:
-            ai_message = runnable.invoke(lc_messages)
+            ai_message = runnable.invoke(lc_messages, timeout=self._request_timeout())
         except openai.APIStatusError as exc:
             if 300 <= exc.status_code < 400:
                 raise LLMError("LLM redirects are not permitted") from None
@@ -366,7 +417,7 @@ class OpenAIClient:
 
         # Step 2: Consume SSE chunks from ChatOpenAI, checking cancellation on each chunk.
         try:
-            for chunk in runnable.stream(lc_messages):
+            for chunk in runnable.stream(lc_messages, timeout=self._request_timeout()):
                 if cancel_event is not None and cancel_event.is_set():
                     raise StreamCancelledError("LLM stream cancelled")
                 if isinstance(chunk, AIMessageChunk):

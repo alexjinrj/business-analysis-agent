@@ -49,9 +49,10 @@ class AgentRuntime:
         self.max_rounds = max_rounds
         self.max_tool_calls = max_tool_calls
 
-        # Per-conversation non-blocking locks + global bounded concurrency semaphore.
+        # Conversations with a turn in progress (one at a time each) + global turn capacity.
+        # A set, not a lock per conversation: it holds only running turns, so it stays small.
         self._registry_lock = Lock()
-        self._conv_locks: dict[str, Lock] = {}
+        self._active_conversations: set[str] = set()
         self._semaphore = BoundedSemaphore(max(1, max_concurrent_turns))
 
         self.graph = build_agent_graph(
@@ -121,20 +122,23 @@ class AgentRuntime:
 
         return str(self.graph.get_graph().draw_mermaid())
 
-    def _acquire_turn_slot(self, conversation_id: str) -> Lock:
-        """Acquire global capacity semaphore and non-blocking per-conversation mutex."""
+    def _acquire_turn_slot(self, conversation_id: str) -> str:
+        """Take one global turn slot and the conversation, without blocking."""
 
         if not self._semaphore.acquire(blocking=False):
             raise ValueError("Runtime concurrency capacity reached; retry shortly")
         with self._registry_lock:
-            conv_lock = self._conv_locks.setdefault(conversation_id, Lock())
-        if not conv_lock.acquire(blocking=False):
+            busy = conversation_id in self._active_conversations
+            if not busy:
+                self._active_conversations.add(conversation_id)
+        if busy:
             self._semaphore.release()
             raise ValueError("Conversation turn already in progress; retry after it finishes")
-        return conv_lock
+        return conversation_id
 
-    def _release_turn_slot(self, conv_lock: Lock) -> None:
-        conv_lock.release()
+    def _release_turn_slot(self, conversation_id: str) -> None:
+        with self._registry_lock:
+            self._active_conversations.discard(conversation_id)
         self._semaphore.release()
 
     def _initial_state(
@@ -199,7 +203,7 @@ class AgentRuntime:
             simulation_run_id=simulation_run_id,
             channel=channel,
         )
-        conv_lock = self._acquire_turn_slot(initial_state["conversation_id"])
+        slot = self._acquire_turn_slot(initial_state["conversation_id"])
         try:
             final_state = self.graph.invoke(
                 initial_state,
@@ -207,7 +211,7 @@ class AgentRuntime:
             )
             return extract_run_payload(final_state)
         finally:
-            self._release_turn_slot(conv_lock)
+            self._release_turn_slot(slot)
 
     def stream(
         self,
@@ -234,7 +238,7 @@ class AgentRuntime:
             simulation_run_id=simulation_run_id,
             channel=channel,
         )
-        conv_lock = self._acquire_turn_slot(initial_state["conversation_id"])
+        slot = self._acquire_turn_slot(initial_state["conversation_id"])
         event_queue: Queue[dict[str, Any] | None] = Queue()
         cancel_event = Event()
 
@@ -253,9 +257,13 @@ class AgentRuntime:
                     event_queue.put({"type": "error", "detail": str(exc)})
             finally:
                 event_queue.put(None)
-                self._release_turn_slot(conv_lock)
+                self._release_turn_slot(slot)
 
-        Thread(target=_worker, name="agent-runtime-stream", daemon=True).start()
+        try:
+            Thread(target=_worker, name="agent-runtime-stream", daemon=True).start()
+        except BaseException:
+            self._release_turn_slot(slot)  # the worker never ran, so it cannot release
+            raise
 
         # Step 3: Yield queued events; set cancel_event immediately if caller drops connection.
         def _iterate() -> Iterator[dict[str, Any]]:

@@ -3754,11 +3754,13 @@ async function sendChat(event) {
           }
           convBox?.scrollTo?.({ top: log.scrollHeight, behavior: "smooth" });
         } else if (ev.type === "stream_reset") {
-          // Primary LLM aborted after partial output; reset bubble before streaming fallback reply.
+          // Partial text is void: the primary model failed (fallback_retry), or it was thinking
+          // before tool calls (tool_calls) or a wrap-up answer (wrap_up).
           streamedText = "";
           liveMessage.innerHTML = "";
           liveMessage.dataset.rawText = "";
-          liveMessage.appendChild(el("p", "md-paragraph muted", "Switching to fallback model…"));
+          const note = ev.reason === "fallback_retry" ? "Switching to fallback model…" : "Analysing…";
+          liveMessage.appendChild(el("p", "md-paragraph muted", note));
           convBox?.scrollTo?.({ top: log.scrollHeight, behavior: "smooth" });
         } else if (ev.type === "token" && ev.delta) {
           streamedText += ev.delta;

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -431,3 +432,18 @@ def test_request_that_cannot_be_saved_is_reported_once_as_failed(
         ("pending_approval", h.audit_rows()[0].approval_id),
         ("error", None),
     ]
+
+
+def test_draft_order_numbers_do_not_collide_on_a_shared_prefix(file_engine: Engine) -> None:
+    store = ApprovalStore(file_engine)
+    now = datetime(2026, 12, 1, tzinfo=UTC)
+    numbers = []
+    for approval_id in ("approval-001", "approval-002"):  # same first 8 characters
+        draft = store.save_purchase_order_draft(
+            approval_id=approval_id, supplier_number="S", sku="K", quantity=1,
+            unit_cost=Decimal("1"), estimated_amount=Decimal("1"), order_date=now,
+            due_date=now, priority=0, snapshot_id="snap",
+        )
+        numbers.append(draft["order_number"])
+    assert len(set(numbers)) == 2
+    assert all(len(n) <= 40 for n in numbers)
