@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from agent.core.llm import LLMClient, load_llm_client_from_env
-from agent.guardrails.topic_guard import load_topic_guard_from_env
+from agent.guardrails.topic_guard import TopicGuard, load_topic_guard_from_env
 from agent.runtime import AgentRuntime
 from agent.skills import make_activate_skill_tool
 from agent.tools import ToolExecutor, ToolRegistry
@@ -60,6 +60,7 @@ def build_runtime(
     *,
     use_llm: bool = True,
     llm_client: LLMClient | None = None,
+    topic_guard: TopicGuard | None = None,
 ) -> AgentRuntime:
     """Assemble the AgentRuntime around the shared executor."""
 
@@ -70,5 +71,5 @@ def build_runtime(
         build_executor(context),
         AgentStore(context.engine),
         client,
-        topic_guard=load_topic_guard_from_env(),
+        topic_guard=topic_guard if topic_guard is not None else load_topic_guard_from_env(),
     )

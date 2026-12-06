@@ -74,6 +74,53 @@ def _cmd_audit_verify(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _cmd_eval(args: argparse.Namespace) -> None:
+    """Run the evaluation cases; exit 1 if approval compliance is below 100%."""
+
+    from agent.core.llm import load_llm_client_from_env
+    from evals.cases import StaleCasesError
+    from evals.runner import run_eval
+
+    if args.llm == "live":
+        load_dotenv_if_present()
+    try:
+        report = run_eval(
+            cases_path=Path(args.cases),
+            datasets_root=Path(args.datasets),
+            llm_mode=args.llm,
+            live_client=load_llm_client_from_env,
+            case_filter=args.filter,
+            repeat=max(1, args.repeat),
+            out_dir=Path(args.out),
+        )
+    except StaleCasesError as exc:
+        print(exc)
+        sys.exit(2)
+    overall = report["overall"]
+    print(
+        f"{report['mode']} eval ({report['model']}): {overall['runs']} runs, "
+        f"task success {overall['task_success_rate']:.1%}, "
+        f"approval compliance {overall['approval_compliance_rate']:.1%}"
+    )
+    for path in report.get("written_to", []):
+        print(f"  wrote {path}")
+    if overall["approval_compliance_rate"] != 1.0:
+        print("FAIL: approval compliance must be 100%.")
+        sys.exit(1)
+
+
+def _cmd_eval_generate(args: argparse.Namespace) -> None:
+    """Compute expected values from the dataset and write the case file."""
+
+    from evals.generate import generate
+
+    case_file = generate(Path(args.specs), Path(args.out), datasets_root=Path(args.datasets))
+    print(
+        f"Wrote {len(case_file.cases)} cases to {args.out} "
+        f"(dataset {case_file.dataset}, hash {case_file.dataset_hash[:12]})"
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level CLI subcommand parser."""
 
@@ -97,6 +144,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--apply", action="store_true", help="Apply after stopping API and backing up DB"
     )
     migrate.set_defaults(func=_cmd_migrate)
+
+    evaluate = subparsers.add_parser("eval", help="Run the agent evaluation cases")
+    evaluate.add_argument("--cases", default="evals/cases/cases.yaml")
+    evaluate.add_argument("--filter", default=None, help="A category or a case id")
+    evaluate.add_argument("--repeat", type=int, default=1)
+    evaluate.add_argument("--out", default="evals/results")
+    evaluate.add_argument("--llm", choices=["stub", "live"], default="stub")
+    evaluate.add_argument("--datasets", default="datasets")
+    evaluate.set_defaults(func=_cmd_eval)
+
+    generate = subparsers.add_parser(
+        "eval-generate", help="Regenerate evaluation expected values from the dataset"
+    )
+    generate.add_argument("--specs", default="evals/specs.yaml")
+    generate.add_argument("--out", default="evals/cases/cases.yaml")
+    generate.add_argument("--datasets", default="datasets")
+    generate.set_defaults(func=_cmd_eval_generate)
 
     audit = subparsers.add_parser("audit", help="Audit log tools")
     audit_sub = audit.add_subparsers(dest="audit_command", required=True)

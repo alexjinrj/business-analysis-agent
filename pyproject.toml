@@ -39,6 +39,7 @@ packages = [
   "src/agent",
   "src/api",
   "src/cli",
+  "src/evals",
 ]
 
 [tool.pytest.ini_options]

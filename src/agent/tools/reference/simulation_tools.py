@@ -105,6 +105,16 @@ class ListLeversInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class GetSimulationSessionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    simulation_session_id: str = Field(
+        min_length=1,
+        max_length=64,
+        description="A baseline_session_id or alternative_session_id from an earlier simulation.",
+    )
+
+
 def _to_event(change: Change) -> ScenarioEvent:
     day = Decimal(getattr(change, "day", 0))
     match change:
@@ -240,7 +250,8 @@ def make_simulation_tools(
     simulations: SimulationService,
     process_catalog: RuntimeProcessCatalog,
 ) -> tuple[ToolSpec[Any], ...]:
-    """Construct ``list_simulation_levers`` and ``run_what_if_simulation``."""
+    """Construct ``list_simulation_levers``, ``run_what_if_simulation`` and
+    ``get_simulation_session``."""
 
     def list_simulation_levers(inp: ListLeversInput, ctx: ToolExecutionContext) -> dict[str, Any]:
         _ = inp
@@ -314,6 +325,38 @@ def make_simulation_tools(
             )
         )
 
+    def get_simulation_session(
+        inp: GetSimulationSessionInput, ctx: ToolExecutionContext
+    ) -> dict[str, Any]:
+        # The executor's scope check has already confirmed the session belongs to this snapshot.
+        session = simulations.get_session(inp.simulation_session_id)
+        return dict(
+            canonical_data(
+                {
+                    "snapshot_id": ctx.snapshot_id,
+                    "state_type": "simulated",
+                    "session_id": session.simulation_session_id,
+                    "name": session.name,
+                    "description": session.description,
+                    "parent_session_id": session.parent_session_id,
+                    "assumptions": [e.model_dump(mode="json") for e in session.scenario_events],
+                }
+            )
+        )
+
+    session_spec = ToolSpec(
+        name="get_simulation_session",
+        description=(
+            "Recall an earlier what-if scenario by its session ID (from a previous simulation "
+            "result): its name and the assumptions (changes) it was run with. Only sessions on "
+            "the current snapshot are visible."
+        ),
+        input_model=GetSimulationSessionInput,
+        access="read",
+        handler=get_simulation_session,
+        skill_tags=("core",),
+        state_type="simulated",
+    )
     levers_spec = ToolSpec(
         name="list_simulation_levers",
         description=(
@@ -344,4 +387,4 @@ def make_simulation_tools(
         verifier="matched_simulation",
         state_type="simulated",
     )
-    return levers_spec, sim_spec
+    return levers_spec, sim_spec, session_spec

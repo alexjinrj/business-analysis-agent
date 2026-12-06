@@ -45,6 +45,7 @@ def test_assistant_carries_context_ids_and_status(client: TestClient) -> None:
         "activate_skill",
         "describe_tables",
         "diagnose_bottleneck",
+        "get_simulation_session",
         "inspect_snapshot",
         "list_simulation_levers",
         "propose_purchase_order",
