@@ -11,11 +11,12 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from domain.process.order_status import SALES_FULFILLED_STATUSES
 from domain.serialization import parse_datetime
 from domain.snapshot.tables import Row, TableName
 
-CLOSED_SALES_STATUSES = frozenset({"paid", "shipped", "cancelled"})
-FULFILLED_SALES_STATUSES = ("paid", "shipped")
+FULFILLED_SALES_STATUSES = SALES_FULFILLED_STATUSES
+CLOSED_SALES_STATUSES = SALES_FULFILLED_STATUSES | {"cancelled"}
 RISK_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 
 

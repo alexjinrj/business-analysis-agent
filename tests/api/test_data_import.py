@@ -9,6 +9,8 @@ from fastapi.testclient import TestClient
 from api.app import create_app
 from api.settings import Settings
 
+LOCAL_CLIENT = ("127.0.0.1", 50000)  # write endpoints accept loopback peers only
+
 DATASETS = Path(__file__).parents[2] / "datasets"
 
 
@@ -123,12 +125,13 @@ def test_row_editing_and_custom_tables_are_gone(client: TestClient) -> None:
 def test_imported_dataset_survives_a_restart(settings: Settings) -> None:
     """The database, not the demo folder, says which dataset is loaded."""
 
-    with TestClient(create_app(settings)) as client:
+    with TestClient(create_app(settings), client=LOCAL_CLIENT) as client:
         response = client.post("/api/v1/data/import", json={"files": _files("northwind_mini")})
         assert response.json()["result"]["imported"] is True
         before = client.get("/api/snapshot").json()
 
-    with TestClient(create_app(settings)) as client:  # restart on the same database file
+    # restart on the same database file
+    with TestClient(create_app(settings), client=LOCAL_CLIENT) as client:
         after = client.get("/api/snapshot").json()
         tables = client.get("/api/v1/data/tables").json()
 

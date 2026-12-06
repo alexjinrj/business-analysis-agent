@@ -16,6 +16,7 @@ from typing import Any, Literal, cast
 from domain.model_types import ProcessId
 from domain.process.catalog import RuntimeProcessCatalog
 from domain.process.definitions import ProcessDefinition, ProcessNodeDefinition
+from domain.process.order_status import PURCHASE_RECEIVED_STATUSES, SALES_FULFILLED_STATUSES
 from domain.serialization import canonical_data, parse_datetime, to_decimal
 from domain.snapshot.models import DataSnapshot
 from domain.snapshot.tables import records_of
@@ -86,7 +87,7 @@ class ProcessObject:
 
     def is_overdue(self, as_of: datetime) -> tuple[bool, Decimal]:
         due = parse_datetime(self.due_date)
-        if due is None or self.status in {"paid", "shipped", "received"}:
+        if due is None or self.status in SALES_FULFILLED_STATUSES | PURCHASE_RECEIVED_STATUSES:
             return False, Decimal("0")
         diff_hours = Decimal(str((as_of - due).total_seconds() / 3600))
         if diff_hours <= 0:

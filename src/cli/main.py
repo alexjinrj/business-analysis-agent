@@ -15,12 +15,17 @@ from db.ingest.importer import seed_dataset
 def _cmd_serve(args: argparse.Namespace) -> None:
     """Start the FastAPI web server using .env settings or CLI host/port overrides."""
 
+    import os
+
     import uvicorn
 
     load_dotenv_if_present()
     settings = load_settings()
     host = args.host or settings.host
     port = args.port or settings.host_port
+    # The app reads its settings again at startup: make them agree with the real bind address,
+    # so write endpoints stay closed (503 without BC_UPLOAD_TOKEN) on a non-local host.
+    os.environ["BC_HOST"] = host
     uvicorn.run("api.main:app", host=host, port=port, reload=args.reload)
 
 
@@ -130,6 +135,7 @@ def _cmd_mcp(args: argparse.Namespace) -> None:
 
     from api.context import DemoContext
     from api.mcp_server import build_mcp_server, serve_http, serve_stdio
+    from api.security import is_local_host
 
     load_dotenv_if_present()
     # stdout is the protocol channel in stdio mode: keep startup output off it.
@@ -142,6 +148,9 @@ def _cmd_mcp(args: argparse.Namespace) -> None:
             sys.exit(2)
         print(f"MCP tools: {', '.join(server.tools)}")
     if args.http:
+        if not is_local_host(args.host):
+            print(f"Refusing to serve MCP over HTTP on {args.host!r}: it has no authentication.")
+            sys.exit(2)
         print(f"MCP streamable HTTP on http://{args.host}:{args.port}/mcp", file=sys.stderr)
         serve_http(server, host=args.host, port=args.port)
     else:

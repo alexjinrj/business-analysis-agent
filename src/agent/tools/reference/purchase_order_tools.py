@@ -140,7 +140,9 @@ def make_purchase_order_tools(
         history = [r for r in tables["purchase_orders"] if r["sku"] == inp.sku]
         same_supplier = [r for r in history if r["supplier_number"] == inp.supplier_number]
         last = max(same_supplier or history, key=lambda r: r["order_date"], default=None)
-        reference_cost = Decimal(last["unit_cost"]) if last else Decimal(item["standard_cost"])
+        reference_cost = (
+            Decimal(last["unit_cost"]) if last else Decimal(item["standard_cost"])
+        ).quantize(Decimal("0.0001"))
         unit_cost = inp.unit_cost if inp.unit_cost is not None else reference_cost
         if unit_cost <= 0:
             raise ValueError("No usable unit cost for this SKU; pass unit_cost explicitly.")
@@ -192,6 +194,8 @@ def make_purchase_order_tools(
                 f"Reason: {inp.reason}"
             ),
             "risk_notes": p.risk_notes,
+            # The approver approves this price: store it, so a later import cannot change it.
+            "resolved_arguments": {"unit_cost": str(p.unit_cost)},
         }
 
     def execute(inp: ProposePurchaseOrderInput, ctx: ToolExecutionContext) -> dict[str, Any]:

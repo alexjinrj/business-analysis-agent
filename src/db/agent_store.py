@@ -15,12 +15,14 @@ from sqlalchemy.orm import Session
 from agent.state import EvidenceDigest, TurnRecord
 from agent.tools.contracts import RuntimeToolResult, ToolExecutionContext
 from db.audit_chain import GENESIS_HASH, compute_row_hash
+from db.engine import write_session
 from db.tables.agent import AgentRunRow, ToolCallAuditRow
 from db.tables.approvals import ApprovalRequestRow
 from db.tables.simulation import SimulationRunRow, SimulationSessionRow
 
-# Serializes audit appends in this process so the hash chain cannot fork. Across processes
-# the unique index on ``seq`` makes a racing writer fail instead of forking the chain.
+# Serializes audit appends in this process. Across processes (web app, MCP server, CLI) the
+# write transaction takes SQLite's write lock before reading the chain head, so a second
+# writer waits for it; the unique index on ``seq`` is the last line of defence.
 _AUDIT_CHAIN_LOCK = Lock()
 
 
@@ -155,7 +157,7 @@ class AgentStore:
             "created_at": datetime.now(UTC).replace(tzinfo=None),  # naive UTC, as stored
             "approval_id": result.approval_id,
         }
-        with _AUDIT_CHAIN_LOCK, Session(self.engine) as db, db.begin():
+        with _AUDIT_CHAIN_LOCK, write_session(self.engine) as db:
             last = db.execute(
                 select(ToolCallAuditRow.seq, ToolCallAuditRow.row_hash)
                 .where(ToolCallAuditRow.seq.is_not(None))

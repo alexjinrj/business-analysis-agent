@@ -79,7 +79,7 @@ nothing.
 
 Authorization: if the backend-only `BC_UPLOAD_TOKEN` environment variable is set, the request must
 carry a matching `X-Upload-Token` header. If it is not set, imports are allowed only when the
-server listens on localhost. Do not place this token in source code, `.env.example`, browser
+server is configured for localhost and the request itself comes from a loopback address. Do not place this token in source code, `.env.example`, browser
 storage or Git.
 
 The `dataset_imports` row (dataset name, batch ID, row counts, time) is what the app shows as

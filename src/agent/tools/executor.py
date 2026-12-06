@@ -243,13 +243,19 @@ class ToolExecutor:
         """Turn a validated act call into an approval request. The handler is NOT run.
 
         The audit row is written first and the request is created only if it succeeded
-        (fail closed): no approval can exist without its proposal in the audit trail.
+        (fail closed): no approval can exist without its proposal in the audit trail. If the
+        request then cannot be saved, ``execute_one`` adds a TOOL_FAILED row for the same call.
         Raises ValueError (→ INVALID_ARGUMENTS) when the preview rejects the arguments.
         """
 
         if self.approvals is None or spec.preview is None:
             raise ToolRejected("ACCESS_DENIED", "Human approval is not available here.")
         preview = spec.preview(validated, ctx)
+        resolved = preview.get("resolved_arguments")
+        if isinstance(resolved, dict) and resolved:
+            # Pin what the approver sees (e.g. a unit cost looked up from the snapshot): the
+            # stored arguments and their hash must not leave it to be re-derived later.
+            validated = _validate(spec, {**validated.model_dump(mode="json"), **resolved})
         stored_args = validated.model_dump(mode="json")
         now = self.clock()
         draft = ApprovalRequestDraft(
@@ -299,7 +305,7 @@ class ToolExecutor:
                 error_code=AUDIT_UNAVAILABLE,
                 error_message="The audit log is unavailable, so no action was proposed.",
             )
-        self.approvals.create(draft)
+        self.approvals.create(draft)  # if this raises, execute_one records TOOL_FAILED
         return result
 
     def record_decision(

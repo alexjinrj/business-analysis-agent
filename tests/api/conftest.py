@@ -9,6 +9,8 @@ from fastapi.testclient import TestClient
 from api.app import create_app
 from api.settings import Settings
 
+LOCAL_CLIENT = ("127.0.0.1", 50000)  # write endpoints accept loopback peers only
+
 DEMO_DATA_DIR = Path(__file__).parents[2] / "datasets/adventureworks_demo"
 
 
@@ -25,5 +27,5 @@ def settings(tmp_path: Path) -> Settings:
 @pytest.fixture
 def client(settings: Settings) -> Iterator[TestClient]:
     app = create_app(settings)
-    with TestClient(app) as test_client:
+    with TestClient(app, client=LOCAL_CLIENT) as test_client:
         yield test_client

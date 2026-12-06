@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import Engine, create_engine, event
+from sqlalchemy.orm import Session
 
 from db.tables import Base
 
@@ -29,6 +32,27 @@ def make_engine(url: str = "sqlite+pysqlite:///:memory:") -> Engine:
 
         event.listen(engine, "connect", _configure_sqlite)
     return engine
+
+
+@contextmanager
+def write_session(engine: Engine) -> Iterator[Session]:
+    """A transaction that takes SQLite's write lock before its first read.
+
+    SQLite's default (deferred) transaction reads under a shared lock and upgrades at the
+    first write; when another process wrote in between, the upgrade fails at once with
+    "database is locked" instead of waiting. ``BEGIN IMMEDIATE`` takes the write lock up front,
+    so a concurrent writer waits (``busy_timeout``) and a read-then-write sees current data.
+    """
+
+    with Session(engine) as session:
+        if engine.dialect.name == "sqlite":
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        try:
+            yield session
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise
 
 
 def sqlite_url(path: str | Path) -> str:

@@ -249,7 +249,7 @@ demo dataset loaded.
 | `TAVILY_API_KEY` | unset | Enables the `web_search` tool |
 | `BC_DB_PATH`, `BC_DEMO_DATA_DIR` | `.local/state.db`, `datasets/adventureworks_demo` | Database file and initial dataset |
 | `BC_VALIDATE_LLM_ON_STARTUP` | `1` | Check the LLM connection once at startup |
-| `BC_UPLOAD_TOKEN` | unset | If set, imports and approval decisions require an `X-Upload-Token` header; if unset, they are allowed only on localhost |
+| `BC_UPLOAD_TOKEN` | unset | If set, imports and approval decisions require an `X-Upload-Token` header; if unset, they are allowed only from a loopback client to a server bound to localhost |
 | `BC_APPROVAL_TTL_HOURS` | `24` | How long an approval request waits before it expires |
 | `BC_PO_MIN_QUANTITY`, `BC_PO_MAX_QUANTITY`, `BC_PO_MAX_AMOUNT` | `1`, `5000`, `50000` | Bounds on one proposed purchase order |
 | `BC_MCP_TOOLS` | unset | Tools the MCP server exposes; unset means core tools only |

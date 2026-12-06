@@ -89,6 +89,31 @@ class ApprovalService:
                 raise ApprovalExpired(latest)
             return outcome(True)
 
+        try:
+            return self._after_claim(request, approval_id, new_status, current_snapshot, outcome)
+        except Exception:
+            # The claim is already stored. Never leave the request stuck in "approved" with no
+            # result: record the failure, so a retry reports it instead of silently nothing.
+            self.store.finish(
+                approval_id,
+                status="failed",
+                result={
+                    "status": "error",
+                    "error_code": "TOOL_FAILED",
+                    "error_message": "The decision could not be completed.",
+                },
+                now=self.clock(),
+            )
+            raise
+
+    def _after_claim(
+        self,
+        request: dict[str, Any],
+        approval_id: str,
+        new_status: Literal["approved", "rejected"],
+        current_snapshot: str,
+        outcome: Callable[..., dict[str, Any]],
+    ) -> dict[str, Any]:
         decision_ctx = ToolExecutionContext(
             snapshot_id=request["snapshot_id"],
             agent_run_id=request["agent_run_id"],

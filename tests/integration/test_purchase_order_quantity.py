@@ -8,6 +8,7 @@ stated, so a substituted number is rejected before an approval request exists.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -153,3 +154,40 @@ def test_agent_turn_passes_the_user_message_to_the_check(context: DemoContext) -
     assert proposal["error_code"] == "INVALID_ARGUMENTS"
     assert not run.get("approvals")
     assert _approval_count(context) == before
+
+
+def test_looked_up_unit_cost_is_pinned_in_the_request(context: DemoContext) -> None:
+    """The approver approves a price; later data must not change what gets executed."""
+
+    result = _propose(context, 12, None)
+    assert result.status == "pending_approval"
+    stored = result.data["arguments"]
+    assert stored["unit_cost"] is not None  # omitted by the caller, resolved by the preview
+    assert f"at {stored['unit_cost']} each" in result.data["summary"]
+    runtime = build_runtime(context, use_llm=False)
+    approved_ctx = ToolExecutionContext(
+        snapshot_id=context.base_manifest().snapshot_id,
+        agent_run_id="run-q",
+        conversation_id="conv-q",
+        channel="web",
+    )
+    # executing without the pinned price no longer matches what the approver saw
+    unpinned = {**stored, "unit_cost": None}
+    mismatch = runtime.executor.execute_approved(
+        approval_id=result.approval_id,
+        tool_name="propose_purchase_order",
+        arguments=unpinned,
+        expected_hash=result.data["arguments_hash"],
+        ctx=approved_ctx,
+    )
+    assert mismatch.error_code == "ARGUMENTS_MISMATCH"
+    executed = runtime.executor.execute_approved(
+        approval_id=result.approval_id,
+        tool_name="propose_purchase_order",
+        arguments=stored,
+        expected_hash=result.data["arguments_hash"],
+        ctx=approved_ctx,
+    )
+    assert executed.status == "ok", executed.error_message
+    draft = executed.data["purchase_order_draft"]
+    assert Decimal(str(draft["unit_cost"])) == Decimal(stored["unit_cost"])

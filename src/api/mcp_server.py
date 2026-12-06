@@ -37,6 +37,7 @@ from agent.tools.contracts import RuntimeToolResult, ToolExecutionContext, ToolS
 from agent.tools.executor import PENDING_APPROVAL_NOTE
 from api.context import DemoContext
 from api.runtime import build_executor
+from api.security import is_local_host
 
 SERVER_NAME = "alex-business-analysis"
 # Never exposed by default: activate_skill (no per-turn skill state over MCP) and web_search
@@ -219,9 +220,12 @@ async def serve_stdio(server: McpToolServer) -> None:
 
 
 def serve_http(server: McpToolServer, *, host: str, port: int) -> None:
-    """Streamable HTTP at ``http://<host>:<port>/mcp``. No authentication: keep it local."""
+    """Streamable HTTP at ``http://<host>:<port>/mcp``. No authentication, so loopback only."""
 
     import uvicorn
+
+    if not is_local_host(host):
+        raise ValueError(f"MCP over HTTP has no authentication; bind to loopback, not {host!r}")
 
     app = server.server.streamable_http_app(host=host)
     uvicorn.run(app, host=host, port=port, log_level="warning")

@@ -28,6 +28,11 @@ PURCHASE_STATUS_TO_NODE: dict[str, str] = {
 SALES_STEP_DONE_STATUSES = frozenset({"approved", "shipped", "invoiced", "paid"})
 PURCHASE_STEP_DONE_STATUSES = frozenset({"received", "invoiced", "paid"})
 
+# Goods have left (sales) or arrived (purchases): an order in one of these is not open demand
+# or supply any more, and cannot be overdue.
+SALES_FULFILLED_STATUSES = frozenset({"shipped", "invoiced", "paid"})
+PURCHASE_RECEIVED_STATUSES = frozenset({"received", "invoiced", "paid"})
+
 SALES_NODE_TO_STATUS = {node: status for status, node in SALES_STATUS_TO_NODE.items()}
 PURCHASE_NODE_TO_STATUS = {node: status for status, node in PURCHASE_STATUS_TO_NODE.items()}
 

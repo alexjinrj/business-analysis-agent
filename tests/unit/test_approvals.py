@@ -391,3 +391,43 @@ def test_next_turn_memory_sees_the_decision(file_engine: Engine) -> None:
     history = build_context_messages([turn])
     assert f"approval request {approval_id}" in history[1]["content"]
     assert "status=executed" in history[1]["content"]
+
+
+def test_unexpected_failure_after_the_claim_marks_the_request_failed(
+    file_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(file_engine)
+    approval_id = h.propose().approval_id
+
+    def crash(**_: Any) -> Any:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(h.executor, "execute_approved", crash)
+    with pytest.raises(RuntimeError):
+        h.service.decide(approval_id, decision="approve", reason="ok", decided_by="me")
+    stored = h.approvals.get(approval_id)
+    assert stored is not None
+    assert stored["status"] == "failed"  # not stuck in "approved" with no result
+    assert stored["result"]["error_code"] == "TOOL_FAILED"
+    again = h.service.decide(approval_id, decision="approve", reason="ok", decided_by="me")
+    assert again["already_decided"] is True
+    assert again["approval"]["status"] == "failed"
+
+
+def test_request_that_cannot_be_saved_is_reported_once_as_failed(
+    file_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _Harness(file_engine)
+
+    def broken(_: Any) -> None:
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(h.approvals, "create", broken)
+    result = h.propose()
+    assert result.status == "error"
+    assert result.error_code == "TOOL_FAILED"
+    # the proposal row, then the failure: no second TOOL_FAILED row from the outer handler
+    assert [(r.status, r.approval_id) for r in h.audit_rows()] == [
+        ("pending_approval", h.audit_rows()[0].approval_id),
+        ("error", None),
+    ]

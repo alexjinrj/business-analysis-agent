@@ -23,6 +23,8 @@ from api.settings import Settings
 from db.audit_chain import verify_chain
 from db.tables import Base
 
+LOCAL_CLIENT = ("127.0.0.1", 50000)  # write endpoints accept loopback peers only
+
 DEMO_DIR = Path(__file__).parents[2] / "datasets/adventureworks_demo"
 SKU, SUPPLIER = "TI-M823", "SPORTFA0001"
 
@@ -234,7 +236,7 @@ def token_client(tmp_path: Path) -> Iterator[TestClient]:
         demo_data_dir=DEMO_DIR,
         upload_token="local-test-token",
     )
-    with TestClient(create_app(settings)) as test_client:
+    with TestClient(create_app(settings), client=LOCAL_CLIENT) as test_client:
         yield test_client
 
 

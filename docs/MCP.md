@@ -10,6 +10,7 @@ assistant has: the same tool definitions, the same checks and the same audit log
 uv run app mcp                         # stdio (for Claude Desktop, Inspector "STDIO")
 uv run app mcp --http                  # streamable HTTP at http://127.0.0.1:8765/mcp
 uv run app mcp --http --port 9000      # another port
+# --host accepts loopback addresses only: the HTTP transport has no authentication
 ```
 
 The server reads `.env` like `app serve` and uses the same database (`BC_DB_PATH`, default
