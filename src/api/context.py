@@ -91,17 +91,18 @@ class DemoContext:
         """For a second process on the same database (the MCP server): if another process
         imported a dataset since, publish its snapshot here too. Returns the base snapshot ID."""
 
-        latest = self.snapshots.latest_import_id()
-        if latest != self._import_id:
-            self.refresh_base_snapshot()  # idempotent: same data, same snapshot ID
-            self._import_id = latest
-        return self.base_snapshot_id
+        with self.import_lock:  # not while an import in this process is half done
+            latest = self.snapshots.latest_import_id()
+            if latest != self._import_id:
+                self.refresh_base_snapshot()  # idempotent: same data, same snapshot ID
+                self._import_id = latest
+            return self.base_snapshot_id
 
     def refresh_base_snapshot(self, as_of: datetime | None = None) -> SnapshotMeta:
         """Publish the business tables as a fresh snapshot (as of the latest business time)."""
 
-        target_as_of = as_of or self.snapshots.latest_business_timestamp()
-        meta = self.snapshots.create_snapshot(target_as_of, company_id=COMPANY_ID)
+        # as_of None: resolved inside the snapshot's own transaction
+        meta = self.snapshots.create_snapshot(as_of, company_id=COMPANY_ID)
         self.base_snapshot_id = meta.snapshot_id
         self._import_id = self.snapshots.latest_import_id()
         return meta

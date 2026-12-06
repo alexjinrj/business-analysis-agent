@@ -194,3 +194,20 @@ def test_each_client_session_gets_its_own_ids(server: McpToolServer) -> None:
 
     gc.collect()
     assert len(server._sessions) <= 1  # the closed session's entry is gone
+
+
+def test_snapshot_time_is_read_inside_the_snapshot_transaction(context: DemoContext) -> None:
+    latest = context.snapshots.latest_business_timestamp()
+    by_default = context.snapshots.create_snapshot()  # as of: resolved in its own transaction
+    assert by_default.snapshot_id == context.snapshots.create_snapshot(latest).snapshot_id
+
+
+def test_following_an_import_waits_for_an_import_in_this_process(context: DemoContext) -> None:
+    from concurrent.futures import ThreadPoolExecutor, wait
+
+    with ThreadPoolExecutor(1) as pool:
+        with context.import_lock:
+            pending = pool.submit(context.follow_latest_import)
+            done, _ = wait([pending], timeout=0.3)
+            assert not done  # blocked while the import holds the lock
+        assert pending.result(timeout=10) == context.base_snapshot_id

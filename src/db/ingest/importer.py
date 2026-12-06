@@ -494,5 +494,4 @@ def seed_dataset(
     if not has_business_data(engine):
         import_demo_dataset(engine, data_dir, source_system=source_system)
     snapshots = SnapshotStore(engine)
-    resolved_as_of = as_of if as_of is not None else snapshots.latest_business_timestamp()
-    return snapshots.create_snapshot(resolved_as_of, company_id=company_id)
+    return snapshots.create_snapshot(as_of, company_id=company_id)

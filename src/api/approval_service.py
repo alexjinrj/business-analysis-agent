@@ -18,8 +18,11 @@ handler is idempotent per approval (one purchase-order draft per approval ID).
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import logging
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from threading import Lock
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -43,6 +46,30 @@ class ApprovalExpired(Exception):
 # How long an execution is presumed alive. Executing an approved action takes well under a
 # second; a request still "approved" after this is taken to be interrupted and may be resumed.
 EXECUTION_LEASE = timedelta(minutes=2)
+
+logger = logging.getLogger("business_coordinator.approvals")
+
+# Decisions on one approval in this process run one after another, so a concurrent repeat
+# waits and returns the finished outcome rather than a half-done "approved" with no result.
+# (Across processes the database lease keeps execution single; a repeat there may still see
+# the request mid-execution.) Entries: approval ID -> [lock, callers using it].
+_DECISION_LOCKS: dict[str, list[Any]] = {}
+_DECISION_LOCKS_GUARD = Lock()
+
+
+@contextmanager
+def _one_decision_at_a_time(approval_id: str) -> Iterator[None]:
+    with _DECISION_LOCKS_GUARD:
+        entry = _DECISION_LOCKS.setdefault(approval_id, [Lock(), 0])
+        entry[1] += 1
+    try:
+        with entry[0]:
+            yield
+    finally:
+        with _DECISION_LOCKS_GUARD:
+            entry[1] -= 1
+            if entry[1] == 0:
+                del _DECISION_LOCKS[approval_id]
 
 
 class ApprovalService:
@@ -70,6 +97,12 @@ class ApprovalService:
     ) -> dict[str, Any]:
         """Record one decision. Repeats return the stored outcome without re-executing."""
 
+        with _one_decision_at_a_time(approval_id):
+            return self._decide(approval_id, decision, reason, decided_by)
+
+    def _decide(
+        self, approval_id: str, decision: Decision, reason: str, decided_by: str
+    ) -> dict[str, Any]:
         owner = str(uuid4())  # this call, as the holder of the execution lease
         request = self._get(approval_id)
         current_snapshot = self.current_snapshot_id()
@@ -135,9 +168,11 @@ class ApprovalService:
                 continue
             current = self.current_snapshot_id()
             try:
-                self._run_claimed(request, "approved", current, outcome, owner)
-            except Exception:
-                continue  # recorded as failed by _run_claimed; go on with the others
+                with _one_decision_at_a_time(approval_id):
+                    self._run_claimed(request, "approved", current, outcome, owner)
+            except Exception:  # recorded as failed by _run_claimed; go on with the others
+                logger.exception("Resuming approval %s failed", approval_id)
+                continue
             resumed.append(approval_id)
         return resumed
 

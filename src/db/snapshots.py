@@ -178,15 +178,24 @@ class SnapshotStore:
         records.sort(key=lambda value: (value["record_type"], value["record_key"]))
         return cast(list[dict[str, Any]], json.loads(canonical_json(records)))
 
-    def create_snapshot(self, as_of_time: datetime, company_id: str = "SG-SME-001") -> SnapshotMeta:
-        if as_of_time.tzinfo is None:
+    def create_snapshot(
+        self, as_of_time: datetime | None = None, company_id: str = "SG-SME-001"
+    ) -> SnapshotMeta:
+        """Publish the business tables as of ``as_of_time`` (default: the latest business time).
+
+        The default is read in the same write transaction as the tables, so an import by
+        another process cannot land in between and be cut at the previous dataset's time.
+        """
+
+        if as_of_time is not None and as_of_time.tzinfo is None:
             raise ValueError("as_of_time must be timezone-aware")
-        normalized_as_of_time = to_storage_time(as_of_time)
-        canonical_as_of_time = from_storage_time(normalized_as_of_time)
         created_at = datetime.now(UTC)
         # One write transaction for reading the business tables, the watermark and writing the
         # snapshot: an import cannot slip in between and make them disagree.
         with write_session(self.engine) as session:
+            resolved = as_of_time or self._latest_business_timestamp(session)
+            normalized_as_of_time = to_storage_time(resolved)
+            canonical_as_of_time = from_storage_time(normalized_as_of_time)
             records = self._snapshot_content(canonical_as_of_time, session)
             content_hash = canonical_hash(records)
             snapshot_id = stable_id(
@@ -288,6 +297,11 @@ class SnapshotStore:
     def latest_business_timestamp(self) -> datetime:
         """Return the latest timezone-aware UTC business timestamp across Actual State tables."""
 
+        with Session(self.engine) as session:
+            return self._latest_business_timestamp(session)
+
+    @staticmethod
+    def _latest_business_timestamp(session: Session) -> datetime:
         columns = (
             CustomerRow.business_timestamp,
             SupplierRow.business_timestamp,
@@ -298,12 +312,11 @@ class SnapshotStore:
             BusinessObjectRow.business_timestamp,
             BusinessEventRow.business_timestamp,
         )
-        with Session(self.engine) as session:
-            candidates = [
-                from_storage_time(value)
-                for column in columns
-                if (value := session.scalar(select(func.max(column)))) is not None
-            ]
+        candidates = [
+            from_storage_time(value)
+            for column in columns
+            if (value := session.scalar(select(func.max(column)))) is not None
+        ]
         return max(candidates) if candidates else datetime.now(UTC)
 
     def counts(self) -> dict[str, int]:

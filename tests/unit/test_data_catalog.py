@@ -189,3 +189,22 @@ def test_equality_on_dates_compares_instants(op: str, value: object, expected: b
 
     row = {"d": "2026-09-13T00:30:00+08:00"}
     assert _matches(row, RecordFilter(field="d", op=op, value=value)) is expected
+
+
+def test_nan_and_infinity_text_are_not_numbers() -> None:
+    from domain.analytics.query import RecordFilter, _matches, _sorted
+
+    rows = [{"n": "Nan"}, {"n": "Infinity"}, {"n": 3}, {"n": "Bob"}]
+    ordered = [r["n"] for r in _sorted(rows, lambda r: r["n"], False)]
+    assert ordered == [3, "Bob", "Infinity", "Nan"]  # numbers first, then text
+    assert _matches({"n": 5}, RecordFilter(field="n", op="gte", value="NaN")) is False
+
+
+def test_a_metric_other_than_count_needs_a_field() -> None:
+    from pydantic import ValidationError
+
+    from domain.analytics.query import Metric
+
+    with pytest.raises(ValidationError, match="needs a numeric field"):
+        Metric(op="sum")
+    assert Metric(op="count").label == "count"

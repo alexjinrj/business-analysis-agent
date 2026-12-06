@@ -214,7 +214,9 @@ is resumed the next time someone decides it (the response then carries `resumed:
 when the app starts. The lease is in the database, so two processes never execute the same
 request at once, and only the lease holder can record the result. Filing the purchase-order
 draft is idempotent per `approval_id` (checked and inserted under SQLite's write lock), so a
-resumed run never creates a second draft.
+resumed run never creates a second draft. Within one process, decisions on the same request run one
+after another, so a concurrent repeat returns the finished outcome. At startup, a request
+whose resume fails is recorded as `failed` and logged, and the others are still resumed.
 
 ## 7. Audit log
 

@@ -382,3 +382,85 @@ def test_draft_saves_from_two_processes_at_once_keep_one_draft(settings: Setting
     finally:
         for engine in engines:
             engine.dispose()
+
+
+def test_concurrent_decisions_in_one_process_both_see_the_finished_outcome(
+    client: TestClient,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    approval_id = _propose(client)["approvals"][0]["approval_id"]
+    payload = {"decision": "approve", "reason": "ok", "decided_by": "Ops lead"}
+    barrier = Barrier(2)
+
+    def decide(_: int) -> dict[str, Any]:
+        barrier.wait()
+        return dict(
+            client.post(f"/api/v1/approvals/{approval_id}/decision", json=payload).json()
+        )
+
+    with ThreadPoolExecutor(2) as pool:
+        bodies = list(pool.map(decide, range(2)))
+    # the second waits for the first: never a pending or half-done "approved" answer
+    assert [b["approval"]["status"] for b in bodies] == ["executed", "executed"]
+    assert sorted(b["already_decided"] for b in bodies) == [False, True]
+
+
+def test_one_failing_resume_does_not_stop_the_others(client: TestClient) -> None:
+    from api.approval_service import ApprovalService
+
+    ids = [_propose(client)["approvals"][0]["approval_id"] for _ in range(2)]
+    for approval_id in ids:
+        _crash_after_claim(client, approval_id)
+    real = client.app.state.runtime.executor  # type: ignore[attr-defined]
+
+    class _FailsFirst:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+        def execute_approved(self, **kwargs: Any) -> Any:
+            if kwargs["approval_id"] == ids[0]:
+                raise RuntimeError("boom")
+            return real.execute_approved(**kwargs)
+
+    store = client.app.state.approvals  # type: ignore[attr-defined]
+    service = ApprovalService(store, _FailsFirst(), lambda: _snapshot_id(client))  # type: ignore[arg-type]
+    assert service.resume_interrupted() == [ids[1]]
+    assert [store.get(i)["status"] for i in ids] == ["failed", "executed"]
+
+
+def _snapshot_id(client: TestClient) -> str:
+    return str(client.app.state.context.base_snapshot_id)  # type: ignore[attr-defined]
+
+
+def test_startup_failing_part_way_still_releases_resources(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import api.app as app_module
+    import api.runtime as runtime_module
+
+    closed: list[str] = []
+    real_build = runtime_module.build_runtime
+
+    def build(context: Any, **kwargs: Any) -> Any:
+        runtime = real_build(context, **kwargs)
+        real_close = runtime.close
+
+        def close() -> None:
+            closed.append("runtime")
+            real_close()
+
+        runtime.close = close
+        return runtime
+
+    def fail(app: Any) -> None:
+        raise RuntimeError("resume failed")
+
+    monkeypatch.setattr(runtime_module, "build_runtime", build)
+    monkeypatch.setattr(app_module, "_resume_interrupted_approvals", fail)
+    with pytest.raises(RuntimeError, match="resume failed"), TestClient(
+        create_app(settings), client=LOCAL_CLIENT
+    ):
+        pass
+    assert closed == ["runtime"]

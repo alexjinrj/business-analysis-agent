@@ -43,6 +43,27 @@ def _resume_interrupted_approvals(app: FastAPI) -> None:
         )
 
 
+async def _probe_llm(app: FastAPI) -> None:
+    """Optional cold-start LLM connectivity probe (non-blocking; logs connected/fallback/error)."""
+
+    if (
+        app.state.runtime.llm_client is None
+        or os.getenv("BC_VALIDATE_LLM_ON_STARTUP", "1") == "0"
+    ):
+        return
+    logger = logging.getLogger("business_coordinator.startup")
+    try:  # a network probe: keep it off the event loop
+        health = await anyio.to_thread.run_sync(
+            lambda: app.state.runtime.check_llm_health(force=True)
+        )
+        if health.get("status") in {"connected", "degraded_fallback"}:
+            logger.info("LLM connectivity validated: %s", health)
+        else:
+            logger.warning("LLM connectivity check warning: %s", health)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("LLM cold-start health probe failed unexpectedly: %s", exc)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Application factory for the Business Coordinator API and browser UI."""
 
@@ -55,30 +76,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         from db.approval_store import ApprovalStore
 
         app.state.context = DemoContext.bootstrap(resolved)
-        app.state.runtime = build_runtime(app.state.context)
-        app.state.approvals = ApprovalStore(app.state.context.engine)
-        _resume_interrupted_approvals(app)
-
-        # Optional cold-start LLM connectivity probe (non-blocking; logs connected/fallback/error).
-        if (
-            app.state.runtime.llm_client is not None
-            and os.getenv("BC_VALIDATE_LLM_ON_STARTUP", "1") != "0"
-        ):
-            logger = logging.getLogger("business_coordinator.startup")
-            try:  # a network probe: keep it off the event loop
-                health = await anyio.to_thread.run_sync(
-                    lambda: app.state.runtime.check_llm_health(force=True)
-                )
-                if health.get("status") in {"connected", "degraded_fallback"}:
-                    logger.info("LLM connectivity validated: %s", health)
-                else:
-                    logger.warning("LLM connectivity check warning: %s", health)
-            except Exception as exc:  # pragma: no cover - defensive
-                logger.warning("LLM cold-start health probe failed unexpectedly: %s", exc)
+        app.state.runtime = None
         try:
+            app.state.runtime = build_runtime(app.state.context)
+            app.state.approvals = ApprovalStore(app.state.context.engine)
+            _resume_interrupted_approvals(app)
+            await _probe_llm(app)
             yield
-        finally:
-            app.state.runtime.close()
+        finally:  # also when startup fails part way
+            if app.state.runtime is not None:
+                app.state.runtime.close()
             app.state.context.engine.dispose()
 
     # Step 2: Instantiate FastAPI with deterministic Decimal JSON serialization.

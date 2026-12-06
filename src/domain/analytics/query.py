@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from domain.analytics.catalog import DATASETS, DatasetName, DatasetSource, Relation, relations_of
 from domain.serialization import parse_datetime
@@ -34,6 +34,12 @@ class Metric(BaseModel):
 
     op: Literal["count", "sum", "avg", "min", "max"]
     field: str | None = Field(default=None, description="Numeric field; omit for count.")
+
+    @model_validator(mode="after")
+    def _needs_field(self) -> Metric:
+        if self.op != "count" and not self.field:
+            raise ValueError(f"metric {self.op!r} needs a numeric field")
+        return self
 
     @property
     def label(self) -> str:
@@ -75,9 +81,11 @@ def _decimal(value: Any) -> Decimal | None:
     if value is None or value == "" or isinstance(value, bool):
         return None
     try:
-        return Decimal(str(value))
+        number = Decimal(str(value))
     except Exception:
         return None
+    # "NaN" / "Infinity" parse as Decimal but are text here (a name, a label), never numbers.
+    return number if number.is_finite() else None
 
 
 _DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -151,7 +159,7 @@ def _matches(row: Row, filt: RecordFilter) -> bool:
 
 
 def _sort_key(value: Any) -> tuple[int, Decimal | datetime | str]:
-    number = _decimal(value)
+    number = _number(value)  # same rule as equality: "007" and "1e3" are codes, not numbers
     if number is not None:
         return (0, number)
     when = _moment(value)
