@@ -1,4 +1,4 @@
-"""Unified local operational CLI: serve, seed, migrate, and audit."""
+"""Unified local operational CLI: serve, seed, migrate, audit, eval and mcp."""
 
 from __future__ import annotations
 
@@ -121,6 +121,33 @@ def _cmd_eval_generate(args: argparse.Namespace) -> None:
     )
 
 
+def _cmd_mcp(args: argparse.Namespace) -> None:
+    """Serve the governed agent tools over MCP (stdio by default, or local HTTP)."""
+
+    import contextlib
+
+    import anyio
+
+    from api.context import DemoContext
+    from api.mcp_server import build_mcp_server, serve_http, serve_stdio
+
+    load_dotenv_if_present()
+    # stdout is the protocol channel in stdio mode: keep startup output off it.
+    with contextlib.redirect_stdout(sys.stderr):
+        context = DemoContext.bootstrap(load_settings())
+        try:
+            server = build_mcp_server(context)
+        except ValueError as exc:  # e.g. BC_MCP_TOOLS names an unknown tool
+            print(exc)
+            sys.exit(2)
+        print(f"MCP tools: {', '.join(server.tools)}")
+    if args.http:
+        print(f"MCP streamable HTTP on http://{args.host}:{args.port}/mcp", file=sys.stderr)
+        serve_http(server, host=args.host, port=args.port)
+    else:
+        anyio.run(serve_stdio, server)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level CLI subcommand parser."""
 
@@ -161,6 +188,12 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument("--out", default="evals/cases/cases.yaml")
     generate.add_argument("--datasets", default="datasets")
     generate.set_defaults(func=_cmd_eval_generate)
+
+    mcp = subparsers.add_parser("mcp", help="Serve the governed agent tools over MCP")
+    mcp.add_argument("--http", action="store_true", help="Streamable HTTP instead of stdio")
+    mcp.add_argument("--host", default="127.0.0.1", help="HTTP bind address (local only)")
+    mcp.add_argument("--port", type=int, default=8765)
+    mcp.set_defaults(func=_cmd_mcp)
 
     audit = subparsers.add_parser("audit", help="Audit log tools")
     audit_sub = audit.add_subparsers(dest="audit_command", required=True)
