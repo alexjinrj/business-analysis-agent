@@ -49,6 +49,10 @@ pythonpath = ["src"]
 markers = [
   "live: live acceptance tests requiring a running API and OPENAI_API_KEY",
 ]
+filterwarnings = [
+  # Third-party: Starlette's TestClient still imports anyio's deprecated BlockingPortal alias.
+  "ignore:The anyio.abc.BlockingPortal alias is deprecated:DeprecationWarning",
+]
 
 [tool.ruff]
 line-length = 100

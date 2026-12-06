@@ -144,6 +144,9 @@ Access modes are `read`, `simulate` and `act`. The registry refuses an `act` too
 `requires_approval` and a `preview`. After an approval request in a turn, the graph removes
 `act` tools from later rounds, so a turn files at most one request. The output guard's
 `approval_honesty` check blocks a reply that claims a pending action already happened.
+The chat graph passes the user's message to the preview as `ctx.user_request` (never
+audited). `propose_purchase_order` uses it to reject a quantity that differs from one the
+user stated, so the model cannot quietly change what was asked.
 
 ```text
                    ┌──────── reject ────────► rejected
