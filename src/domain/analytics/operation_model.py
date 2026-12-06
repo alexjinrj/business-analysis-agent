@@ -17,6 +17,7 @@ from domain.model_types import ProcessId
 from domain.process.catalog import RuntimeProcessCatalog
 from domain.process.definitions import ProcessDefinition, ProcessNodeDefinition
 from domain.process.order_status import PURCHASE_RECEIVED_STATUSES, SALES_FULFILLED_STATUSES
+from domain.process.progress import holds_reservation
 from domain.serialization import canonical_data, parse_datetime, to_decimal
 from domain.snapshot.models import DataSnapshot
 from domain.snapshot.tables import records_of
@@ -202,11 +203,21 @@ def _at_gate(order: ProcessObject, gate_nodes: set[str]) -> bool:
 
 
 def _apply_stock_gates(
-    sales: list[ProcessObject], stock: dict[str, _Stock], gate_nodes: set[str]
+    sales: list[ProcessObject],
+    stock: dict[str, _Stock],
+    gate_nodes: set[str],
+    definition: ProcessDefinition,
 ) -> None:
-    """Allocate stock to gated orders by priority, then age; mark the rest as blocked."""
+    """Allocate stock to gated orders by priority, then age; mark the rest as blocked.
+
+    Orders already past the gate whose goods have not left (e.g. ``picking``) hold their
+    stock, exactly as the simulator reserves it, so only the rest is available at the gate.
+    """
 
     remaining = {sku: s.on_hand for sku, s in stock.items()}
+    for so in sales:
+        if holds_reservation(definition, so.current_node_id, so.status):
+            remaining[so.sku] = remaining.get(so.sku, Decimal("0")) - so.quantity
     waiting = sorted(
         (so for so in sales if _at_gate(so, gate_nodes)),
         key=lambda o: (-o.priority, o.entered_node_at, o.object_number),
@@ -523,14 +534,17 @@ class OperationModel:
         as_of = snapshot.manifest.as_of_time
         stock = _stock_by_sku(snapshot)
         pools = _resource_pools(snapshot)
+        # Name lookups are built once, not per order (that made construction quadratic).
         item_names = _names(snapshot, "item", "sku")
+        supplier_names = _names(snapshot, "supplier", "supplier_number")
+        customer_names = _names(snapshot, "customer", "customer_number")
 
         purchases = [
             _process_object(
                 d,
                 is_sales=False,
                 as_of=as_of,
-                party_names=_names(snapshot, "supplier", "supplier_number"),
+                party_names=supplier_names,
                 item_names=item_names,
             )
             for d in records_of(snapshot, "purchase_order")
@@ -543,7 +557,7 @@ class OperationModel:
                 d,
                 is_sales=True,
                 as_of=as_of,
-                party_names=_names(snapshot, "customer", "customer_number"),
+                party_names=customer_names,
                 item_names=item_names,
             )
             for d in records_of(snapshot, "sales_order")
@@ -552,7 +566,7 @@ class OperationModel:
             so.linked_replenishment_pos = list(pos_by_sku.get(so.sku, []))
 
         gate_nodes = _stock_gate_nodes(catalog)
-        _apply_stock_gates(sales, stock, gate_nodes)
+        _apply_stock_gates(sales, stock, gate_nodes, catalog.definition("order_to_cash"))
         objects = purchases + sales
         lanes = [
             _build_lane(

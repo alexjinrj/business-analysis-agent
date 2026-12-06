@@ -25,7 +25,7 @@ from domain.process.definitions import (
     ProcessNodeDefinition,
     StateEffectDefinition,
 )
-from domain.process.order_status import step_done_statuses
+from domain.process.progress import allocation_window, resume_step
 from domain.serialization import canonical_hash, canonical_json, parse_datetime
 from domain.simulation.models import (
     AccountingImpact,
@@ -209,6 +209,8 @@ class RunContext:
     cycle_started: dict[str, Decimal] = field(default_factory=dict)
     cycle_elapsed: list[Decimal] = field(default_factory=list)
     cycle_completed: set[str] = field(default_factory=set)
+    # A delivery wait per order, woken when a scenario event moves that order's delivery.
+    delivery_changed: dict[str, simpy.Event] = field(default_factory=dict)
     stockout_count: int = 0
     revenue: Decimal = Decimal("0")
     cogs: Decimal = Decimal("0")
@@ -485,7 +487,13 @@ def _duration_wait(
         # converting Decimal deadlines cannot schedule an endless zero-time loop.
         if remaining <= Decimal("0.000001"):
             return
-        yield context.env.timeout(float(min(remaining, Decimal("24"))))
+        # Wait for the delivery time, or until a scenario event moves it (then recompute).
+        subject_id = bindings["subject"].record_id
+        changed = context.env.event()
+        context.delivery_changed[subject_id] = changed
+        yield context.env.timeout(float(remaining)) | changed
+        if context.delivery_changed.get(subject_id) is changed:
+            del context.delivery_changed[subject_id]
 
 
 def _financial_amount(
@@ -755,6 +763,9 @@ def _apply_delivery_adjustment(
     delta = _decimal(event.payload[key]) * Decimal("24")
     current = _decimal(selected.data.get("delivery_adjustment_hours", 0))
     context.state.update(selected.record_id, "delivery_adjustment_hours", current + delta)
+    waiting = context.delivery_changed.pop(selected.record_id, None)
+    if waiting is not None and not waiting.triggered:
+        waiting.succeed()  # the order's delivery wait recomputes from the new time
     context.record_system(
         "supplier_delivery_adjusted",
         selected.record_id,
@@ -1053,47 +1064,13 @@ def _result_metrics(context: RunContext) -> SimulationMetrics:
 
 
 def resume_activity(definition: ProcessDefinition, record: StateRecord) -> str | None:
-    """The step an order continues from, or None if it has nothing left to do.
+    """The step an order continues from, or None if it has nothing left to do (``resume_step``)."""
 
-    An order's ``current_activity_id`` is the step it reached. If its status says that step is
-    finished (``approved``, ``shipped``, ``received``, ``invoiced``; see
-    ``order_status.step_done_statuses``), its effects are in the data and the order continues
-    with the next step. Otherwise the step is still to do (``open`` at receive_order,
-    ``backlog`` at allocate_inventory).
-    """
-
-    current = str(record.data.get("current_activity_id") or definition.initial_activity_id)
-    if current not in {activity.id for activity in definition.activities}:
-        current = definition.initial_activity_id
-    activity = definition.activity(current)
-    status = str(record.data.get("status", ""))
-    if status not in step_done_statuses(definition.primary_object_type):
-        return current
-    if not activity.next:
-        return None  # terminal step done
-    if len(activity.next) == 1 and not activity.next[0].conditions:
-        return activity.next[0].target
-    return current  # branching step: let the step decide where to go
-
-
-def _allocation_window(definition: ProcessDefinition) -> set[str]:
-    """Steps after the stock gate up to the step that consumes the reservation."""
-
-    ids = [activity.id for activity in definition.activities]
-    gate = next(
-        (i for i, a in enumerate(definition.activities)
-         if any(op.wait_if_insufficient for op in a.operations)),
-        None,
+    return resume_step(
+        definition,
+        str(record.data.get("current_activity_id") or ""),
+        str(record.data.get("status", "")),
     )
-    release = next(
-        (i for i, a in enumerate(definition.activities)
-         if any(op.operation == "decrease" and op.target.endswith(".quantity_reserved")
-                for op in a.operations)),
-        None,
-    )
-    if gate is None or release is None or release <= gate:
-        return set()
-    return set(ids[gate + 1 : release + 1])
 
 
 def _start_order(record: StateRecord, snapshot_time: datetime) -> tuple[int, datetime, str]:
@@ -1160,7 +1137,7 @@ def run_simulation(
     # Orders past the stock gate but not yet shipped already hold their stock. These updates
     # stay in the day-0 checkpoint's changes, so the checkpoint replays from the snapshot.
     for definition, subject, start in starts:
-        if start in _allocation_window(definition):
+        if start in allocation_window(definition):
             position = state.related("inventory_position", "sku", subject.data.get("sku"))
             quantity = _decimal(subject.data.get("quantity", 0))
             reserved = _decimal(position.data["quantity_reserved"]) + quantity

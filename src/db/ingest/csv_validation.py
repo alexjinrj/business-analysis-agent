@@ -226,6 +226,10 @@ def _validate_row(source_type: str, row: dict[str, str]) -> dict[str, Any]:
                     "quantity",
                 },
             )
+    if "capacity_units" in parsed and parsed["capacity_units"] != int(parsed["capacity_units"]):
+        # Staff are whole people: the simulator's resources (and its capacity changes) count
+        # workers, so 0.5 would silently become 1 there while the operating model used 0.5.
+        raise ValueError("capacity_units must be a whole number of workers")
     if "active" in row:
         parsed["active"] = _bool(row["active"])
     if "priority" in row:

@@ -72,6 +72,10 @@ Rules that keep this true:
 | What a scenario can change, current values | `domain/simulation/levers.simulation_levers` | `GET /api/v1/simulation/levers`, `list_simulation_levers` |
 | Simulation deltas | `domain/simulation/engine.run_simulation` | Operations What-if, `run_what_if_simulation` |
 
+In `query.py`, date filters compare moments, not text. A date-only bound such as
+`2026-09-30` is compared with each row's date in the row's own time zone; a bound with a
+time is compared as an instant in UTC. Sorting by a date column also orders by instant.
+
 If the assistant and the UI ever disagree on a number, the bug is in one of these modules,
 not in the caller.
 
@@ -92,6 +96,11 @@ not in the caller.
   stops with an "inconsistent data" error. The reservation is part of the day-0
   checkpoint's changes, so every checkpoint replays from the snapshot.
 - Stock is one position per SKU, summed over warehouses, as in the operating model.
+  The operating model's stock gates subtract the same reservations, so both answer the
+  same question about how much stock is free.
+- An expedited or delayed delivery (a supplier delivery event) wakes the waiting receipt,
+  which then arrives at the new time rather than the old one.
+- Two identical run requests at the same time simulate once and store one run.
 - Scenario events dated day 0 (replenishment, supplier delay, capacity change) take effect
   before any order moves. A capacity cut that would leave fewer than one worker, counting
   cuts still waiting for busy workers, stops the run with an error.
@@ -190,6 +199,12 @@ repeat returns `already_decided`. It records the decision as an audit row (`appr
 re-runs the scope check and the preview against the current snapshot, runs the handler with
 `ctx.approval_id` set, and records the result. Request, decision and execution rows share
 the `approval_id`. If the audit log cannot be written, the act is not executed.
+
+If the process stops after an approval is claimed but before its result is recorded, the
+request stays `approved` with no result. It is resumed the next time someone decides it
+(the response then carries `resumed: true`) and when the app starts. Within one process an
+approval is worked on by one caller at a time, and filing the purchase-order draft is
+idempotent per `approval_id`, so a resumed run never creates a second draft.
 
 ## 7. Audit log
 

@@ -60,3 +60,20 @@ def test_explicit_mapping_resolves_noncanonical_upload_headers() -> None:
         "name": "Customer Label",
         "active": "Enabled",
     }
+
+
+def test_fractional_staffing_is_rejected(tmp_path: Path) -> None:
+    source = tmp_path / "resources.csv"
+    header = (Path(__file__).parents[2] / "datasets/synthetic_sme/resources.csv").read_text(
+        encoding="utf-8"
+    ).splitlines()[0]
+    source.write_text(
+        header + "\n"
+        "warehouse_staff,order_to_cash,pick_and_pack,0.5,2026-09-12T23:59:00+08:00,synthetic,r1\n"
+        "sales_staff,order_to_cash,review_credit,2.0,2026-09-12T23:59:00+08:00,synthetic,r2\n",
+        encoding="utf-8",
+    )
+    report = parse_and_validate(source, "resources", "test")
+    assert not report.valid
+    assert [issue.row_number for issue in report.issues] == [2]  # 2.0 is a whole number
+    assert "whole number" in report.issues[0].message

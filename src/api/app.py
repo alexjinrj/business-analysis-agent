@@ -25,6 +25,24 @@ def get_context(request: Request) -> DemoContext:
     return context
 
 
+def _resume_interrupted_approvals(app: FastAPI) -> None:
+    """Finish approved actions a previous process stopped before executing."""
+
+    from api.approval_service import ApprovalService
+
+    context = app.state.context
+    service = ApprovalService(
+        app.state.approvals, app.state.runtime.executor, lambda: context.base_snapshot_id
+    )
+    resumed = service.resume_interrupted()
+    if resumed:
+        logging.getLogger("business_coordinator.startup").warning(
+            "Resumed %d approved action(s) interrupted before execution: %s",
+            len(resumed),
+            ", ".join(resumed),
+        )
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Application factory for the Business Coordinator API and browser UI."""
 
@@ -39,6 +57,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.context = DemoContext.bootstrap(resolved)
         app.state.runtime = build_runtime(app.state.context)
         app.state.approvals = ApprovalStore(app.state.context.engine)
+        _resume_interrupted_approvals(app)
 
         # Optional cold-start LLM connectivity probe (non-blocking; logs connected/fallback/error).
         if (

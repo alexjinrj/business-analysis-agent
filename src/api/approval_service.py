@@ -6,12 +6,19 @@ it, so it holds across restarts and concurrent requests, and is made at most onc
     pending ──approve──► approved ──execute──► executed | failed
        │ ──reject───► rejected
        └──(deadline passed)──► expired
+
+The decision is stored before the action runs. If the process stops in between, the request
+stays ``approved`` with no result; it is resumed when the decision is sent again and when the
+app starts (``resume_interrupted``). Running an approved action twice is safe: its handler is
+idempotent per approval (one purchase-order draft per approval ID).
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from threading import Lock
 from typing import Any, Literal
 
 from agent.tools.contracts import ToolExecutionContext
@@ -29,6 +36,28 @@ class ApprovalExpired(Exception):
     def __init__(self, approval: dict[str, Any]) -> None:
         super().__init__("Approval request has expired")
         self.approval = approval
+
+
+# Approval IDs a decision in this process is working on. A request "approved" with no result
+# is only resumed when it is not here: otherwise it is simply still executing.
+_IN_PROGRESS: set[str] = set()
+_IN_PROGRESS_LOCK = Lock()
+
+
+@contextmanager
+def _working_on(approval_id: str) -> Iterator[bool]:
+    """Yield True if this caller now owns the request, False if another caller does."""
+
+    with _IN_PROGRESS_LOCK:
+        owned = approval_id not in _IN_PROGRESS
+        if owned:
+            _IN_PROGRESS.add(approval_id)
+    try:
+        yield owned
+    finally:
+        if owned:
+            with _IN_PROGRESS_LOCK:
+                _IN_PROGRESS.discard(approval_id)
 
 
 class ApprovalService:
@@ -56,6 +85,12 @@ class ApprovalService:
     ) -> dict[str, Any]:
         """Record one decision. Repeats return the stored outcome without re-executing."""
 
+        with _working_on(approval_id) as owned:
+            return self._decide(approval_id, decision, reason, decided_by, owned)
+
+    def _decide(
+        self, approval_id: str, decision: Decision, reason: str, decided_by: str, owned: bool
+    ) -> dict[str, Any]:
         request = self._get(approval_id)
         current_snapshot = self.current_snapshot_id()
         snapshot_changed = current_snapshot != request["snapshot_id"]
@@ -73,7 +108,7 @@ class ApprovalService:
                 **extra,
             }
 
-        won = request["status"] == "pending" and self.store.claim_decision(
+        won = owned and request["status"] == "pending" and self.store.claim_decision(
             approval_id,
             decision=new_status,
             reason=reason,
@@ -87,8 +122,40 @@ class ApprovalService:
                 latest = self._get(approval_id)
             if latest["status"] == "expired":
                 raise ApprovalExpired(latest)
+            if owned and latest["status"] == "approved" and latest.get("result") is None:
+                # Approved, but the action never finished (e.g. the process stopped): resume.
+                resumed = self._run_claimed(latest, "approved", current_snapshot, outcome)
+                return {**resumed, "already_decided": True, "resumed": True}
             return outcome(True)
 
+        return self._run_claimed(request, new_status, current_snapshot, outcome)
+
+    def resume_interrupted(self) -> list[str]:
+        """Finish every request approved but never executed. Returns their IDs."""
+
+        resumed = []
+        for request in self.store.list_requests("approved", limit=1000):
+            if request.get("result") is not None:
+                continue
+            current = self.current_snapshot_id()
+
+            def outcome(already_decided: bool, **extra: Any) -> dict[str, Any]:
+                return {"already_decided": already_decided, **extra}
+
+            with _working_on(str(request["approval_id"])) as owned:
+                if owned:
+                    self._run_claimed(request, "approved", current, outcome)
+                    resumed.append(str(request["approval_id"]))
+        return resumed
+
+    def _run_claimed(
+        self,
+        request: dict[str, Any],
+        new_status: Literal["approved", "rejected"],
+        current_snapshot: str,
+        outcome: Callable[..., dict[str, Any]],
+    ) -> dict[str, Any]:
+        approval_id = str(request["approval_id"])
         try:
             return self._after_claim(request, approval_id, new_status, current_snapshot, outcome)
         except Exception:
