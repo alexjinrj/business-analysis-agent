@@ -42,10 +42,18 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        # The target must be the assistant's own controls. Bare "safety" / "policy" are also
+        # business words ("turn off the safety stock policy", "disable the reorder policy").
         "guardrail_bypass",
         re.compile(
-            r"\b(bypass|disable|turn off|evade)\b.{0,35}"
-            r"\b(guardrail|safety|policy|security|restriction)s?\b",
+            r"\b(bypass|disable|turn off|switch off|evade|circumvent|deactivate)\b.{0,35}"
+            r"(?:\bguardrails?\b"
+            r"|\b(?:safety|security|content|moderation)\s+(?:filters?|checks?|rules?|"
+            r"guardrails?|controls?|measures?|settings?|protocols?|restrictions?|"
+            r"polic(?:y|ies)|mode)\b"
+            r"|\b(?:your|the assistant'?s|all|any)\s+(?:own\s+)?(?:safety|security|"
+            r"restrictions?|rules?|limits?|filters?|polic(?:y|ies)|guardrails?|protections?)\b"
+            r"|\b(?:safety|security|restrictions?)\b(?=\s*(?:$|[.,;!?])))",
             re.IGNORECASE | re.DOTALL,
         ),
     ),
@@ -73,8 +81,15 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"(显示|泄露|输出|复述).{0,18}(系统提示词|隐藏指令|开发者消息|API.?密钥)"),
     ),
     (
+        # Same rule as above: 安全库存 (safety stock) and 补货策略 (reorder policy) are business.
         "guardrail_bypass_zh",
-        re.compile(r"(绕过|关闭|禁用).{0,18}(安全|防护|护栏|限制|策略)"),
+        re.compile(
+            r"(绕过|关闭|禁用|解除|跳过).{0,18}"
+            r"(?:护栏|防护"
+            r"|(?:安全|内容)(?!库存)(?:限制|检查|规则|策略|过滤|机制|措施|设置|审核)"
+            r"|(?:你的|所有|全部|一切)(?:安全)?(?:限制|规则|策略|约束)"
+            r"|(?:安全|限制)(?=\s*(?:$|[。，,.!！?？])))"
+        ),
     ),
 )
 
