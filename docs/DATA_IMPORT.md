@@ -47,6 +47,9 @@ Matching is deterministic:
    number when they are not uploaded.
 4. Extra columns are not imported and are listed in `ignored_columns`.
 
+Staffing (`capacity_units`) must be a whole number of workers; a fractional value is
+rejected with the row's location.
+
 The mapping direction is always `canonical_field -> uploaded_column`. An optional LLM mapping
 assistant may propose a mapping in the future, but its proposal must still pass the same
 deterministic validation before anything reaches the business tables.

@@ -9,7 +9,8 @@ import csv
 import io
 import json
 from collections.abc import Iterator
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -247,3 +248,48 @@ def test_decision_requires_token_when_configured(token_client: TestClient) -> No
     assert token_client.post(url, json=payload).status_code == 403
     ok = token_client.post(url, json=payload, headers={"X-Upload-Token": "local-test-token"})
     assert ok.status_code == 200
+
+
+def _crash_after_claim(client: TestClient, approval_id: str) -> None:
+    """What a process that stopped between storing the decision and executing leaves."""
+
+    store = client.app.state.approvals  # type: ignore[attr-defined]
+    assert store.claim_decision(
+        approval_id, decision="approved", reason="ok", decided_by_claimed="Ops lead",
+        now=datetime.now(UTC),
+    )
+    stored = store.get(approval_id)
+    assert stored["status"] == "approved" and stored["result"] is None
+
+
+def test_interrupted_approval_resumes_when_decided_again(client: TestClient) -> None:
+    approval_id = _propose(client)["approvals"][0]["approval_id"]
+    _crash_after_claim(client, approval_id)
+    payload = {"decision": "approve", "reason": "ok", "decided_by": "Ops lead"}
+    body = client.post(f"/api/v1/approvals/{approval_id}/decision", json=payload).json()
+    assert body["already_decided"] is True and body["resumed"] is True
+    assert body["approval"]["status"] == "executed"
+    again = client.post(f"/api/v1/approvals/{approval_id}/decision", json=payload).json()
+    assert again.get("resumed") is None  # finished: a repeat changes nothing
+    assert len(client.app.state.approvals.drafts(approval_id)) == 1  # type: ignore[attr-defined]
+
+
+def test_interrupted_approval_resumes_at_startup(settings: Settings) -> None:
+    with TestClient(create_app(settings), client=LOCAL_CLIENT) as first:
+        approval_id = _propose(first)["approvals"][0]["approval_id"]
+        _crash_after_claim(first, approval_id)
+    with TestClient(create_app(settings), client=LOCAL_CLIENT) as restarted:
+        stored = restarted.get(f"/api/v1/approvals/{approval_id}").json()
+        assert stored["status"] == "executed"
+        assert len(stored["drafts"]) == 1
+
+
+def test_running_an_approved_action_twice_keeps_one_draft(client: TestClient) -> None:
+    store = client.app.state.approvals  # type: ignore[attr-defined]
+    now = datetime.now(UTC)
+    args = {"approval_id": "a-1", "supplier_number": SUPPLIER, "sku": SKU, "quantity": 1,
+            "unit_cost": Decimal("1"), "estimated_amount": Decimal("1"), "order_date": now,
+            "due_date": now, "priority": 0, "snapshot_id": "s"}
+    first, second = store.save_purchase_order_draft(**args), store.save_purchase_order_draft(**args)
+    assert first["draft_id"] == second["draft_id"]
+    assert len(store.drafts("a-1")) == 1

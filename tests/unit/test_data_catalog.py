@@ -142,3 +142,32 @@ def test_empty_values_sort_last_in_both_directions(descending: bool) -> None:
     numbers = [Decimal("5"), Decimal("2")] if descending else [Decimal("2"), Decimal("5")]
     assert ordered[:2] == numbers
     assert all(v in (None, "") for v in ordered[2:])
+
+
+@pytest.mark.parametrize(
+    ("actual", "op", "value", "expected"),
+    [
+        # 00:30 +08:00 is 16:30 UTC the day before: earlier than 20:00 UTC
+        ("2026-09-13T00:30:00+08:00", "gte", "2026-09-12T20:00:00Z", False),
+        ("2026-09-13T00:30:00+08:00", "lte", "2026-09-12T20:00:00Z", True),
+        # a bare date is the row's own business date
+        ("2026-09-13T00:30:00+08:00", "gte", "2026-09-13", True),
+        ("2026-09-13T00:30:00+08:00", "lte", "2026-09-12", False),
+    ],
+)
+def test_dates_compare_as_instants_across_time_zones(
+    actual: str, op: str, value: str, expected: bool
+) -> None:
+    from domain.analytics.query import RecordFilter, _matches
+
+    assert _matches({"d": actual}, RecordFilter(field="d", op=op, value=value)) is expected
+
+
+def test_mixed_time_zones_sort_by_instant() -> None:
+    from domain.analytics.query import _sorted
+
+    rows = [{"d": "2026-09-13T00:30:00+08:00"}, {"d": "2026-09-12T20:00:00Z"}]
+    assert [r["d"] for r in _sorted(rows, lambda r: r["d"], False)] == [
+        "2026-09-13T00:30:00+08:00",  # 16:30 UTC on the 12th
+        "2026-09-12T20:00:00Z",
+    ]

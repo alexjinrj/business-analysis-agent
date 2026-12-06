@@ -213,6 +213,13 @@ class ApprovalStore:
     ) -> dict[str, Any]:
         draft_id = str(uuid4())
         with Session(self.engine) as db, db.begin():
+            existing = db.scalar(
+                select(PurchaseOrderDraftRow).where(
+                    PurchaseOrderDraftRow.approval_id == approval_id
+                )
+            )
+            if existing is not None:  # a resumed execution: the draft is already there
+                return _draft_dict(existing)
             row = PurchaseOrderDraftRow(
                 id=draft_id,
                 approval_id=approval_id,

@@ -136,3 +136,103 @@ def test_item_without_a_stock_row_has_zero_stock(engine: Engine, tmp_path: Path)
     replenish = _event("inventory_replenishment", sku=SKU, quantity="3")
     result = run_simulation(without, [replenish], 2, 42)  # raised "expected one ..." before
     assert result.summary_metrics.ending_backlog == 0
+
+
+def test_identical_runs_requested_at_once_simulate_once_and_store_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    import db.simulation_store as simulation_store
+    from db.engine import create_schema, make_engine, sqlite_url
+    from db.simulation_store import SimulationService
+
+    engine = make_engine(sqlite_url(tmp_path / "runs.db"))  # shared by threads, like processes
+    create_schema(engine)
+
+    bundle = build(engine, tmp_path, sales=[_so("SO-1", "backlog", 2)], inventory=[_stock(SKU, 5)])
+    same_process = SimulationService(engine)
+    other_process = SimulationService(engine)  # its own cache, like a second process
+    session = same_process.create_session(bundle.manifest.snapshot_id, "s")
+    calls = []
+    real = simulation_store.run_simulation
+    gate = Barrier(4, timeout=10)
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(simulation_store, "run_simulation", counted)
+
+    def run(service: Any) -> str:
+        gate.wait()
+        result = service.run_session(
+            session.simulation_session_id, bundle, horizon_days=3, random_seed=1
+        )
+        return str(result.simulation_run_id)
+
+    services = [same_process, same_process, other_process, other_process]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        run_ids = list(pool.map(run, services))  # raised IntegrityError before
+    assert len(set(run_ids)) == 1
+    assert len(calls) <= 2  # at most once per service (process), never once per request
+
+
+def test_operating_model_counts_stock_held_by_orders_being_picked(
+    engine: Engine, tmp_path: Path
+) -> None:
+    from domain.analytics.operation_model import OperationModel
+    from domain.process.catalog import load_runtime_process_catalog
+
+    bundle = build(
+        engine, tmp_path,
+        sales=[_so("SO-PICK", "picking", 8), _so("SO-NEXT", "backlog", 5)],
+        inventory=[_stock(SKU, 10)],
+    )
+    model = OperationModel.from_snapshot(bundle, load_runtime_process_catalog()).to_dict()
+    blocked = [
+        o["object_number"] for o in model["objects"] if o.get("blocking_reason")
+    ]
+    assert blocked == ["SO-NEXT"]  # only 2 of the 10 units are free
+    result = run_simulation(bundle, [], 1, 42)  # the simulator agrees
+    assert [e for e in result.event_trace if e.event_type == "stockout_wait_started"]
+
+
+def test_expedited_delivery_arrives_at_the_new_time(engine: Engine, tmp_path: Path) -> None:
+    # as of 2026-09-12 23:59 +08:00; due 3 days later (hour ~72)
+    po = _po("PO-1", "ordered", 10, due_date="2026-09-15T23:59:00+08:00")
+    bundle = build(
+        engine, tmp_path, sales=[_so("SO-1", "paid", 1)], inventory=[_stock(SKU, 0)],
+        purchases=[po],
+    )
+    # at hour 12, pull the delivery 2.5 days earlier: due at hour 12
+    expedite = _event(
+        "supplier_delivery_delayed", day="0.5", purchase_order_number="PO-1", days_delta="-2.5"
+    )
+    result = run_simulation(bundle, [expedite], 4, 42)
+    [arrived] = [e for e in result.event_trace if e.event_type == "supplier_delivery_arrived"]
+    assert arrived.simulated_hour < Decimal("13")  # arrived at hour 24 before
+
+
+def test_operating_model_builds_name_lookups_once(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import domain.analytics.operation_model as operation_model
+    from domain.process.catalog import load_runtime_process_catalog
+
+    bundle = build(
+        engine, tmp_path,
+        sales=[_so(f"SO-{n}", "backlog", 1) for n in range(20)],
+        inventory=[_stock(SKU, 10)],
+    )
+    calls = []
+    real = operation_model._names
+
+    def counted(*args: Any) -> dict[str, str]:
+        calls.append(args[1])
+        return real(*args)
+
+    monkeypatch.setattr(operation_model, "_names", counted)
+    operation_model.OperationModel.from_snapshot(bundle, load_runtime_process_catalog())
+    assert sorted(calls) == ["customer", "item", "supplier"]  # not once per order

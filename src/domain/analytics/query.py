@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Callable
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -79,6 +80,20 @@ def _decimal(value: Any) -> Decimal | None:
         return None
 
 
+_DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
+_DATE_TIME = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}.*)?")
+
+
+def _moment(value: Any) -> datetime | None:
+    """A datetime, or an ISO date / date-time string; naive values are UTC."""
+
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
+    if isinstance(value, str) and _DATE_TIME.fullmatch(value.strip()):
+        return parse_datetime(value.strip())
+    return None
+
+
 _PLAIN_NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?")
 
 
@@ -115,16 +130,29 @@ def _matches(row: Row, filt: RecordFilter) -> bool:
         return str(filt.value).lower() in str(actual or "").lower()
     if actual is None or actual == "":
         return False  # an empty value is neither above nor below anything
+    when, bound = _moment(actual), _moment(filt.value)
+    if when is not None and bound is not None:
+        if _DATE_ONLY.fullmatch(str(filt.value).strip()):
+            # A bare date means the business date, in each row's own time zone.
+            day, bound_day = when.date(), bound.date()
+            return day >= bound_day if filt.op == "gte" else day <= bound_day
+        when, bound = when.astimezone(UTC), bound.astimezone(UTC)  # one instant, any zone
+        return when >= bound if filt.op == "gte" else when <= bound
     lhs, rhs = _decimal(actual), _decimal(filt.value)
-    if lhs is None or rhs is None:  # ISO dates compare correctly as text
+    if lhs is None or rhs is None:
         lhs_s, rhs_s = str(actual), str(filt.value)
         return lhs_s >= rhs_s if filt.op == "gte" else lhs_s <= rhs_s
     return lhs >= rhs if filt.op == "gte" else lhs <= rhs
 
 
-def _sort_key(value: Any) -> tuple[int, Decimal | str]:
+def _sort_key(value: Any) -> tuple[int, Decimal | datetime | str]:
     number = _decimal(value)
-    return (0, number) if number is not None else (1, str(value))
+    if number is not None:
+        return (0, number)
+    when = _moment(value)
+    if when is not None:
+        return (1, when.astimezone(UTC))  # mixed time zones sort by the real instant
+    return (2, str(value))
 
 
 def _is_empty(value: Any) -> bool:

@@ -10,6 +10,7 @@ from typing import Any, cast
 from sqlalchemy import Engine, literal_column, select
 from sqlalchemy.orm import Session
 
+from db.engine import write_session
 from db.tables.simulation import (
     AccountingImpactRow,
     SimulationEventRow,
@@ -47,6 +48,8 @@ class SimulationService:
         self._cache: OrderedDict[RunKey, SimulationRunResult] = OrderedDict()
         self._cache_size = cache_size
         self._cache_lock = Lock()
+        # One computation per run key at a time; [lock, number of callers using it].
+        self._key_locks: dict[RunKey, list[Any]] = {}
 
     def create_session(
         self, base_snapshot_id: str, name: str, description: str = ""
@@ -170,10 +173,35 @@ class SimulationService:
             if cached is not None:
                 self._cache.move_to_end(key)
                 return cached
+            entry = self._key_locks.setdefault(key, [Lock(), 0])
+            entry[1] += 1
+        try:
+            with entry[0]:  # the same run requested twice at once is simulated once
+                with self._cache_lock:
+                    cached = self._cache.get(key)
+                if cached is not None:
+                    return cached
+                return self._simulate_and_store(key, session_id, snapshot, events)
+        finally:
+            with self._cache_lock:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    del self._key_locks[key]
+
+    def _simulate_and_store(
+        self,
+        key: RunKey,
+        session_id: str,
+        snapshot: DataSnapshot,
+        events: list[ScenarioEvent],
+    ) -> SimulationRunResult:
+        _, _, _, _, _, horizon_days, random_seed = key
         result = run_simulation(snapshot, events, horizon_days, random_seed, catalog=self.catalog)
         persisted_run_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{session_id}:{result.result_hash}"))
         result = result.model_copy(update={"simulation_run_id": persisted_run_id})
-        with Session(self.engine) as database, database.begin():
+        # Check and insert under SQLite's write lock: another process storing the same run
+        # (same deterministic ID) waits, then finds it, instead of failing on the primary key.
+        with write_session(self.engine) as database:
             existing = database.get(SimulationRunRow, persisted_run_id)
             if existing is None:
                 database.add(
