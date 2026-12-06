@@ -502,3 +502,58 @@ def test_day_zero_checkpoint_replays_from_the_snapshot(engine: Engine, tmp_path:
     position = replay.related("inventory_position", "sku", SKU)
     assert position.data["quantity_reserved"] == Decimal("2")
     assert position.data["quantity_available"] == Decimal("3")
+
+
+# ---- Third review (after 7380ea2) -----------------------------------------------------
+
+
+@pytest.mark.parametrize("event_type", ["order_arrival", "inventory_replenishment"])
+def test_quantities_finer_than_four_places_are_rejected(event_type: str) -> None:
+    with pytest.raises(ValueError, match="4 decimal places"):
+        ScenarioEvent(
+            event_type=event_type,  # type: ignore[arg-type]
+            payload={"sku": SKU, "quantity": "0.00004"},
+        )
+    # trailing zeros are not extra precision
+    ScenarioEvent(
+        event_type=event_type,  # type: ignore[arg-type]
+        payload={"sku": SKU, "quantity": "1.50000"},
+    )
+
+
+def test_csv_quantities_finer_than_four_places_are_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "inventory.csv"
+    rows = [_stock(SKU, 0)]
+    rows[0]["quantity"] = "1.00001"
+    shutil.copy(SOURCE / "inventory.csv", path)
+    _write(path, rows)
+    report = parse_and_validate(path, "inventory", "adventureworks-v1")
+    assert not report.valid
+    assert any("4 decimal places" in issue.message for issue in report.issues)
+
+
+def test_stock_units_never_round() -> None:
+    from domain.simulation.engine import _units
+
+    assert _units(Decimal("0.3")) == 3000
+    with pytest.raises(ValueError, match="4 decimal places"):
+        _units(Decimal("0.00004"))
+
+
+def test_waiting_backlog_is_not_rescanned_per_order() -> None:
+    import simpy
+
+    from domain.simulation.engine import StockGate
+
+    env = simpy.Environment()
+    gate = StockGate(env, Decimal("0"))
+    waiting = [gate.get(Decimal("2"), priority=i % 3) for i in range(4000)]
+    assert gate.examined == 0  # queuing at zero stock looks at nobody
+    gate.put(Decimal("1"))  # fits no one: still nothing scanned
+    assert gate.examined == 0
+    gate.put(Decimal("3"))  # 4 units: two orders fit, one pass over the queue
+    assert gate.examined == 4000
+    served = [event for event in waiting if event.triggered]
+    assert len(served) == 2
+    # highest priority first (priority 2 = every third order, starting at index 2)
+    assert waiting[2].triggered and waiting[5].triggered

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import heapq
 import uuid
 from collections.abc import Generator, Mapping
 from dataclasses import dataclass, field
@@ -116,22 +117,34 @@ STOCK_SCALE = Decimal("10000")  # stock is counted in 0.0001 units, as integers
 
 
 def _units(quantity: Decimal) -> int:
-    return int((quantity * STOCK_SCALE).to_integral_value(rounding=ROUND_HALF_UP))
+    """Exact integer units. Inputs are validated to 4 decimal places, so nothing rounds."""
+
+    scaled = quantity * STOCK_SCALE
+    if scaled != scaled.to_integral_value():
+        raise ValueError(f"quantity {quantity} has more than 4 decimal places")
+    return int(scaled)
 
 
 class StockGate:
     """Available stock of one SKU, in exact integer units (never floats).
 
-    Orders that cannot be served wait. Whenever stock arrives, waiting orders are served in
-    the operating model's order: priority first, then the longest wait; an order that does
-    not fit is skipped so a smaller one behind it can still be served.
+    Orders that cannot be served wait. When stock arrives, waiting orders are served in the
+    operating model's order: priority first, then the longest wait; an order that does not
+    fit is skipped so a smaller one behind it can still be served.
+
+    Invariant: every waiting order needs more than the current level. So a new request is
+    either served at once or simply queued, and the queue is only walked when a ``put``
+    makes room for at least its smallest request: a long backlog at zero stock costs
+    nothing per new order.
     """
 
     def __init__(self, env: simpy.Environment, quantity: Decimal) -> None:
         self.env = env
         self.units = _units(quantity)
-        self._waiting: list[tuple[tuple[int, Decimal, int], int, simpy.Event]] = []
+        self._waiting: dict[int, tuple[tuple[int, Decimal, int], int, simpy.Event]] = {}
+        self._sizes: list[tuple[int, int]] = []  # (units, sequence) min-heap, lazily pruned
         self._sequence = 0
+        self.examined = 0  # waiting entries looked at while serving (for tests)
 
     @property
     def level(self) -> Decimal:
@@ -139,23 +152,33 @@ class StockGate:
 
     def get(self, quantity: Decimal, priority: int = 0) -> simpy.Event:
         event = self.env.event()
+        units = _units(quantity)
+        if units <= self.units:  # no waiting order fits (invariant), so this one goes first
+            self.units -= units
+            event.succeed()
+            return event
         self._sequence += 1
         key = (-priority, _decimal(self.env.now), self._sequence)
-        self._waiting.append((key, _units(quantity), event))
-        self._serve()
+        self._waiting[self._sequence] = (key, units, event)
+        heapq.heappush(self._sizes, (units, self._sequence))
         return event
 
     def put(self, quantity: Decimal) -> simpy.Event:
         self.units += _units(quantity)
-        self._serve()
+        while self._sizes and self._sizes[0][1] not in self._waiting:
+            heapq.heappop(self._sizes)
+        if self._sizes and self._sizes[0][0] <= self.units:
+            self._serve()
         return self.env.timeout(0)
 
     def _serve(self) -> None:
-        for entry in sorted(self._waiting, key=lambda item: item[0]):
-            _, units, event = entry
+        for sequence, (_, units, event) in sorted(
+            self._waiting.items(), key=lambda item: item[1][0]
+        ):
+            self.examined += 1
             if units <= self.units:
                 self.units -= units
-                self._waiting.remove(entry)
+                del self._waiting[sequence]
                 event.succeed()
 
 

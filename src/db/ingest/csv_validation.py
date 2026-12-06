@@ -153,10 +153,18 @@ def _datetime(value: str) -> datetime:
     return result
 
 
-def _decimal(value: str, *, positive: bool = False, nonnegative: bool = False) -> Decimal:
+def _decimal(
+    value: str,
+    *,
+    positive: bool = False,
+    nonnegative: bool = False,
+    max_places: int | None = None,
+) -> Decimal:
     result = Decimal(value)
     if not result.is_finite():  # Decimal accepts "Infinity" and "NaN"; metrics cannot
         raise ValueError("must be a finite number")
+    if max_places is not None and result != result.quantize(Decimal(1).scaleb(-max_places)):
+        raise ValueError(f"can have at most {max_places} decimal places")
     if positive and result <= 0:
         raise ValueError("must be greater than zero")
     if nonnegative and result < 0:
@@ -190,6 +198,7 @@ def _validate_row(source_type: str, row: dict[str, str]) -> dict[str, Any]:
         if key in row:
             parsed[key] = _decimal(
                 row[key],
+                max_places=4 if key == "quantity" else None,
                 positive=key in {"unit_price", "unit_cost", "capacity_units"},
                 nonnegative=key
                 in {

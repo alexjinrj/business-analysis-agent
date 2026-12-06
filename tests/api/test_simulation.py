@@ -143,3 +143,13 @@ def test_audit_reads_the_stored_run_without_simulating(
     # comparing again with the same inputs reuses the results too
     assert client.post("/api/compare", json=spec).status_code == 200
     assert client.get("/api/simulation/runs/not-a-run").status_code == 404
+
+
+def test_event_quantity_precision_is_validated(client: TestClient) -> None:
+    session_id = _session(client)
+    response = client.post(
+        f"/api/sessions/{session_id}/events",
+        json={"event_type": "order_arrival", "sku": "TT-R982", "quantity": "0.00004"},
+    )
+    assert response.status_code == 422
+    assert "4 decimal places" in response.text

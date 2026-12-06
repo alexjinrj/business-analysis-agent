@@ -58,6 +58,15 @@ class ActivityRunStatus(CanonicalModel):
 # --- Scenarios and results ---------------------------------------------------
 
 
+# Stock quantities are tracked in 0.0001 units: finer quantities cannot be stocked exactly.
+QUANTITY_STEP = Decimal("0.0001")
+
+
+def check_quantity_precision(quantity: Decimal, what: str) -> None:
+    if quantity != quantity.quantize(QUANTITY_STEP):
+        raise ValueError(f"{what} can have at most 4 decimal places")
+
+
 class ScenarioEvent(CanonicalModel):
     scenario_event_id: UUIDString | None = None
     event_type: ScenarioEventType
@@ -87,6 +96,7 @@ class ScenarioEvent(CanonicalModel):
                 raise ValueError("order arrival quantity and unit price must be numeric") from exc
             if not quantity.is_finite() or quantity <= 0:
                 raise ValueError("order arrival quantity must be greater than zero")
+            check_quantity_precision(quantity, "order arrival quantity")
             if not unit_price.is_finite() or unit_price <= 0:
                 raise ValueError("order arrival unit price must be greater than zero")
             priority = self.payload.get("priority", 0)
@@ -102,6 +112,7 @@ class ScenarioEvent(CanonicalModel):
                 raise ValueError("inventory replenishment quantity must be numeric") from exc
             if not quantity.is_finite() or quantity <= 0:
                 raise ValueError("inventory replenishment quantity must be greater than zero")
+            check_quantity_precision(quantity, "inventory replenishment quantity")
         if self.event_type in {"activity_duration_changed", "process_parameter_changed"}:
             key = "hours" if self.event_type == "activity_duration_changed" else "value"
             try:

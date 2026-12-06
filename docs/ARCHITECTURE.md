@@ -86,7 +86,8 @@ not in the caller.
 - Orders start in the operating model's stock-gate order (priority, then time at the step),
   and orders arriving at the same moment start highest priority first. When stock arrives,
   waiting orders are served by priority, then by how long they waited.
-- Stock is counted in exact 0.0001 units (no floating point). Orders already past
+- Stock is counted in exact 0.0001 units (no floating point); CSV quantities and scenario
+  quantities with more decimal places are rejected at input. Orders already past
   allocation hold their stock as reserved; if they hold more than is on hand, the run
   stops with an "inconsistent data" error. The reservation is part of the day-0
   checkpoint's changes, so every checkpoint replays from the snapshot.
