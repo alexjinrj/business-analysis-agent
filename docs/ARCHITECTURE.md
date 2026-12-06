@@ -78,12 +78,18 @@ not in the caller.
 **How a simulation starts from the snapshot** (`domain/simulation/engine.py`):
 
 - Every order with work left runs (each process's `active_statuses`), starting from
-  `resume_activity`. If the order's status is the one its current step sets (`approved`,
-  `shipped`, `received`, `invoiced`), that step already happened and the order continues
-  with the next one; otherwise the step is still to do (`backlog` at allocate_inventory).
-  Nothing that is already in the data (shipments, receipts, invoices) is applied twice.
-- Orders start in the operating model's stock-gate order: priority, then time at the step.
-  Orders already past allocation hold their stock as reserved.
+  `resume_activity`. Statuses that mean the order's step is finished (`approved`, `shipped`,
+  `received`, `invoiced`; listed in `domain/process/order_status.py`) continue with the next
+  step, and the order is moved to that step's queue. Any other status means the step is
+  still to do (`open` at receive_order, `backlog` at allocate_inventory). Nothing already in
+  the data (shipments, receipts, invoices) is applied twice.
+- Orders start in the operating model's stock-gate order (priority, then time at the step),
+  and orders arriving at the same moment start highest priority first. When stock arrives,
+  waiting orders are served by priority, then by how long they waited.
+- Stock is counted in exact 0.0001 units (no floating point). Orders already past
+  allocation hold their stock as reserved; if they hold more than is on hand, the run
+  stops with an "inconsistent data" error. The reservation is part of the day-0
+  checkpoint's changes, so every checkpoint replays from the snapshot.
 - Stock is one position per SKU, summed over warehouses, as in the operating model.
 - Runs use the process definitions the app loaded (`BC_CONFIG_DIR`). A run is deterministic
   in its inputs; `SimulationService` keeps recent results in memory, so repeating a run or

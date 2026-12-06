@@ -394,3 +394,111 @@ def test_repeated_run_reuses_the_result(
         i.event_type for i in first.accounting_impacts
     ]
     assert service.get_run("no-such-run") is None
+
+
+# ---- Second review (after 059d65b) ----------------------------------------------------
+
+
+DONE = [_so("SO-DONE", "paid", 1, sku=OTHER_SKU)]  # imports need at least one sales order
+
+
+def _arrival(number: str, day: str, priority: int, quantity: str = "1") -> ScenarioEvent:
+    return ScenarioEvent(
+        event_type="order_arrival", effective_day=Decimal(day),
+        payload={"sku": SKU, "quantity": quantity, "order_number": number, "priority": priority},
+    )
+
+
+def test_fractional_stock_is_exact(engine: Engine, tmp_path: Path) -> None:
+    """0.3 in stock covers orders of 0.1 and 0.2 (no float rounding)."""
+
+    bundle = build(engine, tmp_path, sales=DONE, inventory=[_stock(SKU, 0)])
+    stock = ScenarioEvent(
+        event_type="inventory_replenishment", effective_day=Decimal("0"),
+        payload={"sku": SKU, "quantity": "0.3"},
+    )
+    orders = [_arrival("SO-01", "0", 0, "0.1"), _arrival("SO-02", "0", 0, "0.2")]
+    result = run_simulation(bundle, [stock, *orders], 3, 42)
+    assert sorted(_events(result, "inventory_allocated")) == ["SO-01", "SO-02"]
+    assert _events(result, "stockout_wait_started") == []
+    assert result.summary_metrics.fulfilment_rate == Decimal("1")
+
+
+def test_open_orders_are_received_before_credit_review(engine: Engine, tmp_path: Path) -> None:
+    bundle = build(engine, tmp_path, sales=[_so("SO-OPEN", "open", 1)], inventory=[_stock(SKU, 5)])
+    slow_receive = ScenarioEvent(
+        event_type="activity_duration_changed", effective_day=Decimal("0"),
+        payload={"process_id": "order_to_cash", "activity_id": "receive_order", "hours": "48"},
+    )
+    result = run_simulation(bundle, [slow_receive], 5, 42)
+    assert "SO-OPEN" in _events(result, "order_received")
+    invoiced = [
+        item.simulated_hour for item in result.event_trace
+        if item.event_type == "customer_invoiced"
+        and item.details.get("object_number") == "SO-OPEN"
+    ]
+    assert invoiced and invoiced[0] > Decimal("48")
+
+
+def test_new_orders_arriving_together_are_served_by_priority(
+    engine: Engine, tmp_path: Path
+) -> None:
+    bundle = build(engine, tmp_path, sales=DONE, inventory=[_stock(SKU, 1)])
+    orders = [_arrival("SO-P0", "1", 0), _arrival("SO-P9", "1", 9)]
+    result = run_simulation(bundle, orders, 4, 42)
+    assert _events(result, "inventory_allocated") == ["SO-P9"]
+
+
+def test_waiting_orders_get_new_stock_by_priority(engine: Engine, tmp_path: Path) -> None:
+    """The low-priority order waits longer, but the high-priority one is served first."""
+
+    bundle = build(engine, tmp_path, sales=DONE, inventory=[_stock(SKU, 0)])
+    events = [
+        _arrival("SO-EARLY-LOW", "0", 0),
+        _arrival("SO-LATE-HIGH", "1", 9),
+        ScenarioEvent(
+            event_type="inventory_replenishment", effective_day=Decimal("2"),
+            payload={"sku": SKU, "quantity": "1"},
+        ),
+    ]
+    result = run_simulation(bundle, events, 4, 42)
+    assert _events(result, "inventory_allocated") == ["SO-LATE-HIGH"]
+
+
+def test_resumed_orders_are_queued_where_they_are(engine: Engine, tmp_path: Path) -> None:
+    bundle = build(
+        engine, tmp_path, sales=[_so("SO-INVOICED", "invoiced", 1)], inventory=[_stock(SKU, 5)]
+    )
+    result = run_simulation(bundle, [], 2, 42)
+    day0, day1 = result.node_timeline[0].nodes, result.node_timeline[1].nodes
+    # day 0 mirrors the operating model; once running, the order waits for payment
+    assert day0["order_to_cash.record_customer_invoice"].queued == 1
+    assert day1["order_to_cash.record_customer_invoice"].queued == 0
+    assert day1["order_to_cash.collect_customer_payment"].queued == 1
+
+
+def test_reservations_beyond_stock_are_rejected(engine: Engine, tmp_path: Path) -> None:
+    bundle = build(
+        engine, tmp_path, sales=[_so("SO-PICK", "picking", 6)], inventory=[_stock(SKU, 5)]
+    )
+    with pytest.raises(ValueError, match="inconsistent data.*KB-M87"):
+        run_simulation(bundle, [], 3, 42)
+
+
+def test_day_zero_checkpoint_replays_from_the_snapshot(engine: Engine, tmp_path: Path) -> None:
+    bundle = build(
+        engine, tmp_path, sales=[_so("SO-PICK", "picking", 2)], inventory=[_stock(SKU, 5)]
+    )
+    result = run_simulation(bundle, [], 2, 42)
+    day0 = result.checkpoints[0]
+    assert day0.changes  # the reservation is recorded
+    replay = snapshot_to_state(bundle)
+    for change in day0.changes:
+        assert change.operation == "updated"
+        for field_name, values in change.changed_fields.items():
+            replay.update(change.record_id, field_name, values["after"])
+    assert replay.state_version == day0.state_version
+    assert replay.state_hash(day0.simulated_hour) == day0.state_hash
+    position = replay.related("inventory_position", "sku", SKU)
+    assert position.data["quantity_reserved"] == Decimal("2")
+    assert position.data["quantity_available"] == Decimal("3")

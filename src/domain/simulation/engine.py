@@ -24,6 +24,7 @@ from domain.process.definitions import (
     ProcessNodeDefinition,
     StateEffectDefinition,
 )
+from domain.process.order_status import step_done_statuses
 from domain.serialization import canonical_hash, canonical_json, parse_datetime
 from domain.simulation.models import (
     AccountingImpact,
@@ -111,6 +112,53 @@ class CapacityPool:
         return self.capacity_hours + (horizon_hours - self.last_change_hour) * self.capacity
 
 
+STOCK_SCALE = Decimal("10000")  # stock is counted in 0.0001 units, as integers
+
+
+def _units(quantity: Decimal) -> int:
+    return int((quantity * STOCK_SCALE).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+class StockGate:
+    """Available stock of one SKU, in exact integer units (never floats).
+
+    Orders that cannot be served wait. Whenever stock arrives, waiting orders are served in
+    the operating model's order: priority first, then the longest wait; an order that does
+    not fit is skipped so a smaller one behind it can still be served.
+    """
+
+    def __init__(self, env: simpy.Environment, quantity: Decimal) -> None:
+        self.env = env
+        self.units = _units(quantity)
+        self._waiting: list[tuple[tuple[int, Decimal, int], int, simpy.Event]] = []
+        self._sequence = 0
+
+    @property
+    def level(self) -> Decimal:
+        return Decimal(self.units) / STOCK_SCALE
+
+    def get(self, quantity: Decimal, priority: int = 0) -> simpy.Event:
+        event = self.env.event()
+        self._sequence += 1
+        key = (-priority, _decimal(self.env.now), self._sequence)
+        self._waiting.append((key, _units(quantity), event))
+        self._serve()
+        return event
+
+    def put(self, quantity: Decimal) -> simpy.Event:
+        self.units += _units(quantity)
+        self._serve()
+        return self.env.timeout(0)
+
+    def _serve(self) -> None:
+        for entry in sorted(self._waiting, key=lambda item: item[0]):
+            _, units, event = entry
+            if units <= self.units:
+                self.units -= units
+                self._waiting.remove(entry)
+                event.succeed()
+
+
 @dataclass
 class RunContext:
     env: simpy.Environment
@@ -118,7 +166,7 @@ class RunContext:
     config: RuntimeProcessCatalog
     horizon_hours: Decimal
     pools: dict[str, CapacityPool]
-    availability: dict[str, simpy.Container]
+    availability: dict[str, StockGate]
     snapshot_time: datetime
     trace: list[SimulationTraceEvent] = field(default_factory=list)
     impacts: list[AccountingImpact] = field(default_factory=list)
@@ -318,11 +366,11 @@ def _apply_effect(
     if effect.operation != "set" and container is not None:
         amount = _decimal(value)
         if effect.operation == "increase":
-            yield container.put(float(amount))
+            yield container.put(amount)
         else:
-            if not effect.wait_if_insufficient and _decimal(container.level) < amount:
+            if not effect.wait_if_insufficient and container.level < amount:
                 raise ValueError(f"insufficient value for {effect.target}")
-            yield container.get(float(amount))
+            yield container.get(amount, _priority(bindings))
     # Read the value only now: other orders may have changed it while this one waited.
     current = context.state.record(record_id).data.get(field_name)
     if effect.operation == "set":
@@ -332,6 +380,10 @@ def _apply_effect(
     else:
         updated = _decimal(current or 0) - _decimal(value)
     context.state.update(record_id, field_name, updated)
+
+
+def _priority(bindings: Mapping[str, StateRecord]) -> int:
+    return int(bindings["subject"].data.get("priority", 0) or 0)
 
 
 def _reserve_waiting_effects(
@@ -350,7 +402,7 @@ def _reserve_waiting_effects(
             raise ValueError("wait_if_insufficient requires an inventory availability target")
         subject = bindings["subject"]
         node_key = f"{subject.data['process_id']}.{activity.id}"
-        if _decimal(container.level) < amount:
+        if container.level < amount:
             context.stock_blocked.add((subject.record_id, node_key))
             context.stockout_count += 1
             context.record_system(
@@ -361,7 +413,7 @@ def _reserve_waiting_effects(
                 required=amount,
                 available=container.level,
             )
-        yield container.get(float(amount))
+        yield container.get(amount, _priority(bindings))
         context.stock_blocked.discard((subject.record_id, node_key))
         # Re-read after the wait: allocations and receipts by other orders happened meanwhile.
         current = context.state.record(record.record_id).data[field_name]
@@ -472,6 +524,8 @@ def _run_workflow(
 ) -> Generator[simpy.Event, None, None]:
     if _counts_toward_cycle(definition, initial_activity_id):
         context.cycle_started[subject_id] = context.now
+    # An order resuming after a finished step is now queued at the step it continues from.
+    context.state.update(subject_id, "current_activity_id", initial_activity_id)
     activity_id: str | None = initial_activity_id
     while activity_id is not None:
         activity = definition.activity(activity_id)
@@ -561,8 +615,6 @@ def _apply_inventory_replenishment(
     except ValueError as exc:
         raise ValueError(f"unknown inventory replenishment SKU: {sku}") from exc
     container = context.availability[inventory.record_id]
-    if _decimal(container.level) + quantity > _decimal(container.capacity):
-        raise ValueError(f"inventory capacity exceeded for SKU: {sku}")
 
     quantity_on_hand = _decimal(inventory.data["quantity_on_hand"]) + quantity
     quantity_available = _decimal(inventory.data["quantity_available"]) + quantity
@@ -587,7 +639,7 @@ def _apply_inventory_replenishment(
         unit_cost=unit_cost,
         total_cost=total_cost,
     )
-    yield container.put(float(quantity))
+    yield container.put(quantity)
 
 
 def validate_definition_override(config: RuntimeProcessCatalog, event: ScenarioEvent) -> None:
@@ -965,22 +1017,19 @@ def _result_metrics(context: RunContext) -> SimulationMetrics:
 def resume_activity(definition: ProcessDefinition, record: StateRecord) -> str | None:
     """The step an order continues from, or None if it has nothing left to do.
 
-    An order's ``current_activity_id`` is the step it reached. If its status is the status that
-    step itself sets (``approved`` after approve_order, ``shipped`` after ship_goods), the step
-    already happened and its effects are in the data, so the order continues with the next
-    step. Otherwise the step is still to do (``backlog`` at allocate_inventory).
+    An order's ``current_activity_id`` is the step it reached. If its status says that step is
+    finished (``approved``, ``shipped``, ``received``, ``invoiced``; see
+    ``order_status.step_done_statuses``), its effects are in the data and the order continues
+    with the next step. Otherwise the step is still to do (``open`` at receive_order,
+    ``backlog`` at allocate_inventory).
     """
 
     current = str(record.data.get("current_activity_id") or definition.initial_activity_id)
     if current not in {activity.id for activity in definition.activities}:
         current = definition.initial_activity_id
     activity = definition.activity(current)
-    produced = {
-        str(effect.value)
-        for effect in activity.operations
-        if effect.operation == "set" and effect.target == "subject.status"
-    }
-    if str(record.data.get("status", "")) not in produced:
+    status = str(record.data.get("status", ""))
+    if status not in step_done_statuses(definition.primary_object_type):
         return current
     if not activity.next:
         return None  # terminal step done
@@ -1070,29 +1119,27 @@ def run_simulation(
             if start is not None:
                 starts.append((definition, subject, start))
 
-    # Orders past the stock gate but not yet shipped already hold their stock.
+    # Orders past the stock gate but not yet shipped already hold their stock. These updates
+    # stay in the day-0 checkpoint's changes, so the checkpoint replays from the snapshot.
     for definition, subject, start in starts:
         if start in _allocation_window(definition):
             position = state.related("inventory_position", "sku", subject.data.get("sku"))
             quantity = _decimal(subject.data.get("quantity", 0))
             reserved = _decimal(position.data["quantity_reserved"]) + quantity
+            on_hand = _decimal(position.data["quantity_on_hand"])
+            if reserved > on_hand:
+                raise ValueError(
+                    f"inconsistent data: orders past allocation hold {reserved} units of "
+                    f"SKU {subject.data.get('sku')} but only {on_hand} are on hand"
+                )
             state.update(position.record_id, "quantity_reserved", reserved)
-            state.update(
-                position.record_id,
-                "quantity_available",
-                max(Decimal("0"), _decimal(position.data["quantity_on_hand"]) - reserved),
-            )
-    state.drain_checkpoint_changes()
+            state.update(position.record_id, "quantity_available", on_hand - reserved)
     env = simpy.Environment()
     pools = {
         name: CapacityPool(env, capacity) for name, capacity in state.resource_capacities.items()
     }
     availability = {
-        record.record_id: simpy.Container(
-            env,
-            capacity=10**12,
-            init=float(_decimal(record.data["quantity_available"])),
-        )
+        record.record_id: StockGate(env, _decimal(record.data["quantity_available"]))
         for record in state.records_of_type("inventory_position")
     }
     horizon_hours = Decimal(horizon_days) * Decimal("24")
@@ -1117,7 +1164,7 @@ def run_simulation(
     for definition, subject, start in starts:
         env.process(_run_workflow(context, definition, subject.record_id, start))
 
-    scenario_sequence = 0
+    arrivals: list[tuple[ScenarioEvent, int]] = []
     for event in events:
         if event.event_type == "resource_capacity_changed":
             env.process(_apply_capacity_change(context, event))
@@ -1129,15 +1176,16 @@ def run_simulation(
             if event.effective_day > 0:
                 env.process(_apply_definition_override(context, event))
         elif event.event_type == "order_arrival":
-            scenario_sequence += 1
-            env.process(
-                _run_scenario_order(
-                    context,
-                    config.definition("order_to_cash"),
-                    event,
-                    scenario_sequence,
-                )
-            )
+            arrivals.append((event, len(arrivals) + 1))
+    # Orders arriving at the same time start highest priority first, so they also reach each
+    # shared step (and the stock gate) first, as in the operating model.
+    arrivals.sort(
+        key=lambda item: (item[0].effective_day, -int(item[0].payload.get("priority", 0)))
+    )
+    for event, sequence in arrivals:
+        env.process(
+            _run_scenario_order(context, config.definition("order_to_cash"), event, sequence)
+        )
 
     _checkpoint(context, 0)
     for day in range(1, horizon_days + 1):
