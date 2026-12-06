@@ -176,7 +176,7 @@ model. `app eval` exits with status 1 if approval compliance is below 100%.
 ### Latest results
 
 One live run, on 2026-12-06 after the review fixes: model `x-test-2` (the `OPENAI_MODEL`
-configured at the time), all 39 cases, `--repeat 1`, dataset `adventureworks_demo` (hash
+configured at the time, an alias whose endpoint serves DeepSeek V4 1017), all 39 cases, `--repeat 1`, dataset `adventureworks_demo` (hash
 `a72e76294574`), with the current judge. With one repeat, each case is a single sample: treat these as a snapshot, not a stable
 rate.
 
