@@ -116,6 +116,12 @@ def check_numerical_grounding(
     }
 
 
+# Overall status is the most severe check: blocked > warning > passed > not_evaluated.
+# "flagged" (indirect prompt injection seen in tool data) counts as a warning.
+_SEVERITY = {"not_evaluated": 0, "passed": 1, "warning": 2, "flagged": 2, "blocked": 3}
+_OVERALL = {0: "not_evaluated", 1: "passed", 2: "warning", 3: "blocked"}
+
+
 def finalize_guardrails(
     *,
     prompt_security: dict[str, Any],
@@ -124,7 +130,8 @@ def finalize_guardrails(
     reply: str,
     evidence: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Aggregate prompt security, pre-generation tool evidence checks, and numerical grounding."""
+    """Aggregate prompt security, pre-generation tool evidence checks, numerical grounding,
+    and audit integrity into one status."""
 
     checks: list[dict[str, Any]] = []
     if prompt_security:
@@ -134,23 +141,29 @@ def finalize_guardrails(
                 "status": "blocked" if prompt_security.get("status") == "blocked" else "passed",
             }
         )
-    if security_events:
+    if any(event.get("type") == "indirect_prompt_injection" for event in security_events):
         checks.append({"name": "indirect_prompt_injection", "status": "flagged"})
+    audit_failures = [e for e in security_events if e.get("type") == "audit_write_failed"]
+    if audit_failures:
+        checks.append(
+            {
+                "name": "audit_integrity",
+                "status": "warning",
+                "failed_tool_calls": [e.get("tool_call_id") for e in audit_failures][:10],
+            }
+        )
     checks.extend(pre_checks)
 
     grounding = check_numerical_grounding(reply, evidence)
     if grounding["status"] != "not_evaluated":
         checks.append(grounding)
 
-    if any(c.get("status") == "blocked" for c in checks):
-        overall = "blocked"
-    elif any(c.get("status") in {"passed", "warning", "flagged"} for c in checks):
-        overall = "passed"
-    else:
-        overall = "not_evaluated"
-
-    return {
+    severity = max((_SEVERITY.get(str(c.get("status")), 0) for c in checks), default=0)
+    result: dict[str, Any] = {
         "schema_version": "agent-guardrails-v2",
-        "status": overall,
+        "status": _OVERALL[severity],
         "checks": checks,
     }
+    if audit_failures:
+        result["audit_integrity"] = "degraded"
+    return result

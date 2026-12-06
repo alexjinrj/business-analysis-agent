@@ -31,3 +31,47 @@ def test_agent_runs_migration_on_pre_runtime_database(tmp_path: Path) -> None:
         }
     finally:
         engine.dispose()
+
+
+def test_audit_key_migration_preserves_rows(tmp_path: Path) -> None:
+    from sqlalchemy import text
+
+    from db.tables.agent import ToolCallAuditRow
+
+    root = Path(__file__).parents[2]
+    config = Config(str(root / "src/db/alembic.ini"))
+    config.set_main_option("script_location", str(root / "src/db/migrations"))
+    url = sqlite_url(tmp_path / "audit.db")
+    config.set_main_option("sqlalchemy.url", url)
+    command.upgrade(config, "0010_dataset_imports")
+    engine = make_engine(url)
+    try:
+        # 0001 replays today's metadata; rebuild the pre-0011 audit table to test the upgrade.
+        with engine.begin() as conn:
+            ToolCallAuditRow.__table__.drop(conn)
+            conn.execute(
+                text(
+                    "CREATE TABLE tool_call_audit (id VARCHAR(36) PRIMARY KEY,"
+                    " agent_case_id VARCHAR(80) NOT NULL, tool_name VARCHAR(80) NOT NULL,"
+                    " argument_hash VARCHAR(64) NOT NULL, result_reference VARCHAR(80),"
+                    " result_hash VARCHAR(64), status VARCHAR(20) NOT NULL,"
+                    " error_code VARCHAR(80), duration_ms INTEGER NOT NULL,"
+                    " created_at DATETIME NOT NULL)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO tool_call_audit VALUES ('call_0', 'run-1', 't', 'h', NULL, NULL,"
+                    " 'ok', NULL, 1, '2026-01-01 00:00:00')"
+                )
+            )
+        command.upgrade(config, "head")
+        columns = {c["name"] for c in inspect(engine).get_columns("tool_call_audit")}
+        assert {"tool_call_id", "channel", "conversation_id"} <= columns
+        with engine.connect() as conn:
+            rows = conn.execute(text("SELECT id, tool_call_id FROM tool_call_audit")).all()
+        assert len(rows) == 1
+        assert rows[0].tool_call_id == "call_0"
+        assert rows[0].id != "call_0"
+    finally:
+        engine.dispose()

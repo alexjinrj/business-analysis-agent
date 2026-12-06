@@ -3351,6 +3351,44 @@ function renderEvidencePanel(reply) {
   return trace;
 }
 
+/**
+ * Guardrail notice under an answer whose overall guardrail status is "warning":
+ * lists figures that were not found in the tool evidence, flagged tool data, and audit gaps.
+ * Returns null when there is nothing to warn about.
+ */
+function renderGuardrailNotice(reply) {
+  const guardrails = reply?.guardrails;
+  if (!guardrails || guardrails.status !== "warning") return null;
+  const checks = Array.isArray(guardrails.checks) ? guardrails.checks : [];
+  const box = el("div", "guardrail-notice tone-warn");
+  box.dataset.status = "warning";
+  box.appendChild(el("strong", null, "Check before relying on this answer"));
+  const list = el("ul", "guardrail-notice-list");
+  const grounding = checks.find((c) => c.name === "numerical_grounding" && c.status === "warning");
+  if (grounding) {
+    const numbers = Array.isArray(grounding.ungrounded_numbers) ? grounding.ungrounded_numbers : [];
+    const line = el("li");
+    line.appendChild(el("span", null, "Some figures were not found in the tool evidence"));
+    if (numbers.length) {
+      line.appendChild(el("span", null, ": "));
+      numbers.forEach((num, idx) => {
+        if (idx) line.appendChild(el("span", null, ", "));
+        line.appendChild(el("code", "guardrail-number", String(num)));
+      });
+    }
+    list.appendChild(line);
+  }
+  if (checks.some((c) => c.name === "indirect_prompt_injection")) {
+    list.appendChild(el("li", null, "Tool data contained instruction-like text; it was treated as data only"));
+  }
+  if (guardrails.audit_integrity === "degraded") {
+    list.appendChild(el("li", null, "Some tool calls could not be written to the audit log"));
+  }
+  if (!list.children.length) list.appendChild(el("li", null, "A guardrail check raised a warning"));
+  box.appendChild(list);
+  return box;
+}
+
 function fillAssistantPrompt(prompt) {
   const input = document.getElementById("chat-input");
   input.value = prompt;
@@ -3511,6 +3549,8 @@ async function sendChat(event) {
       if (Array.isArray(reply.evidence) && reply.evidence.length) {
         log.appendChild(renderEvidencePanel(reply));
       }
+      const fallbackNotice = renderGuardrailNotice(reply);
+      if (fallbackNotice) log.appendChild(fallbackNotice);
       return;
     }
 
@@ -3580,6 +3620,8 @@ async function sendChat(event) {
     if (Array.isArray(finalPayload.evidence) && finalPayload.evidence.length) {
       log.appendChild(renderEvidencePanel(finalPayload));
     }
+    const notice = renderGuardrailNotice(finalPayload);
+    if (notice) log.appendChild(notice);
     convBox?.scrollTo?.({ top: log.scrollHeight, behavior: "smooth" });
   } catch (error) {
     if (liveMessage) {

@@ -37,6 +37,7 @@ class AgentTurnState(TypedDict, total=False):
 
     agent_run_id: str
     conversation_id: str
+    channel: Literal["web", "api", "mcp", "eval"]
     snapshot_id: str
     snapshot_as_of_time: str | None
     snapshot_created_at: str | None

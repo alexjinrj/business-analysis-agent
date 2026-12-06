@@ -2,6 +2,7 @@
 
 from agent.tools.contracts import (
     AccessMode,
+    Channel,
     RuntimeToolResult,
     StateScope,
     ToolExecutionContext,
@@ -12,6 +13,7 @@ from agent.tools.registry import ToolRegistry
 
 __all__ = [
     "AccessMode",
+    "Channel",
     "RuntimeToolResult",
     "StateScope",
     "ToolExecutionContext",

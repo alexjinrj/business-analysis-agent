@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, TypedDict
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -34,7 +34,13 @@ class AssistantRequest(BaseModel):
         return value
 
 
-def _live_snapshot_kwargs(context: DemoContext) -> dict[str, str]:
+class _SnapshotKwargs(TypedDict):
+    snapshot_id: str
+    snapshot_as_of_time: str
+    snapshot_created_at: str
+
+
+def _live_snapshot_kwargs(context: DemoContext) -> _SnapshotKwargs:
     manifest = context.base_manifest()
     return {
         "snapshot_id": manifest.snapshot_id,
@@ -88,6 +94,7 @@ def assistant_stream(body: AssistantRequest, request: Request) -> StreamingRespo
             conversation_id=str(body.conversation_id) if body.conversation_id else None,
             session_id=str(body.session_id) if body.session_id else None,
             simulation_run_id=str(body.run_id) if body.run_id else None,
+            channel="web",
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

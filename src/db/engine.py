@@ -38,6 +38,12 @@ def sqlite_url(path: str | Path) -> str:
 
 
 def create_schema(engine: Engine) -> None:
+    """Create missing tables, then bring tables made by older versions up to date."""
+
+    from db.schema_upgrades import upgrade_legacy_schema
+
+    with engine.begin() as conn:
+        upgrade_legacy_schema(conn)
     Base.metadata.create_all(engine)
 
 

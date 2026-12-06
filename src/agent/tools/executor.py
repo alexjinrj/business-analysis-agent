@@ -9,11 +9,16 @@ error code and fix its own arguments on the next round:
     ACCESS_DENIED      tool's access mode is not allowed for the agent
     SCOPE_REJECTED     arguments reference a snapshot/session outside this request
     TOOL_FAILED        unexpected handler crash (details hidden from the model)
+    AUDIT_UNAVAILABLE  the audit row could not be written, so an ``act`` call was refused
+
+Audit failures are handled by risk: ``read``/``simulate`` calls fail open (the result is
+returned, marked ``audit_integrity="degraded"``), ``act`` calls fail closed (no effect).
 """
 
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -28,8 +33,12 @@ from agent.tools.contracts import RuntimeToolResult, ToolExecutionContext, ToolS
 from agent.tools.registry import ToolRegistry
 
 ScopeCheck = Callable[[dict[str, Any], str], None]
-AuditSink = Callable[[RuntimeToolResult, dict[str, Any], str, int], None]
+# (result, validated-or-raw arguments, execution context, duration in ms)
+AuditSink = Callable[[RuntimeToolResult, dict[str, Any], ToolExecutionContext, int], None]
 BatchItem = tuple[RuntimeToolResult, dict[str, Any], ToolSpec[Any] | None]
+
+AUDIT_UNAVAILABLE = "AUDIT_UNAVAILABLE"
+_log = logging.getLogger("agent.audit")
 
 
 class ToolRejected(Exception):
@@ -105,6 +114,30 @@ class ToolExecutor:
         self.audit = audit
         self.max_workers = max(1, max_workers)
 
+    def write_audit(
+        self,
+        result: RuntimeToolResult,
+        args: dict[str, Any],
+        ctx: ToolExecutionContext,
+        elapsed_ms: int,
+    ) -> bool:
+        """Write one audit row. Returns False (and logs, without arguments) on failure."""
+
+        if self.audit is None:
+            return True
+        try:
+            self.audit(result, args, ctx, elapsed_ms)
+        except Exception as exc:
+            _log.error(
+                "Audit write failed: tool=%s call_id=%s channel=%s error=%s",
+                result.tool_name,
+                result.tool_call_id,
+                ctx.channel,
+                type(exc).__name__,
+            )
+            return False
+        return True
+
     def _authorize(self, name: str, active_skills: Sequence[str] | None) -> ToolSpec[Any]:
         spec = self.registry.get(name)
         if spec is None:
@@ -146,9 +179,9 @@ class ToolExecutor:
                 snapshot_id=ctx.snapshot_id,
                 **fields,
             )
-            if self.audit is not None:
-                elapsed_ms = int((perf_counter() - started) * 1000)
-                self.audit(result, args, ctx.agent_run_id, elapsed_ms)
+            elapsed_ms = int((perf_counter() - started) * 1000)
+            if not self.write_audit(result, args, ctx, elapsed_ms):
+                result.audit_integrity = "degraded"  # read/simulate: fail open, but say so
             return result, args
 
         try:

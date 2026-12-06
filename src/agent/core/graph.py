@@ -137,6 +137,7 @@ def extract_run_payload(state: dict[str, Any] | AgentTurnState) -> dict[str, Any
         "model_usage": list(state.get("model_usage", [])),
         "prompt_security": dict(state.get("prompt_security", {})),
         "security_events": list(state.get("security_events", [])),
+        "channel": state.get("channel", "api"),
     }
     for optional in ("guardrails", "observability"):
         if state.get(optional) is not None:
@@ -357,11 +358,13 @@ def build_agent_graph(deps: GraphDependencies) -> Any:
         evidence = list(state.get("evidence", []))
         events = list(state.get("events", []))
         active_skills = list(state.get("active_skills", []))
+        security_events = list(state.get("security_events", []))
         progress = {
             "seen_call_ids": seen_ids,
             "active_skills": active_skills,
             "evidence": evidence,
             "events": events,
+            "security_events": security_events,
             "last_tool_outputs": [],
         }
         try:
@@ -373,6 +376,7 @@ def build_agent_graph(deps: GraphDependencies) -> Any:
                     snapshot_id=state["snapshot_id"],
                     agent_run_id=state["agent_run_id"],
                     conversation_id=state["conversation_id"],
+                    channel=state.get("channel", "api"),
                 ),
                 active_skills=active_skills,
                 cancel_event=_CANCEL_EVENT.get(),
@@ -395,7 +399,17 @@ def build_agent_graph(deps: GraphDependencies) -> Any:
                 state_type=result.state_type,
                 error_message=result.error_message,
             )
-            result_dict = result.model_dump(mode="json", exclude_none=True)
+            if result.audit_integrity == "degraded":
+                security_events.append(
+                    {
+                        "type": "audit_write_failed",
+                        "tool_name": result.tool_name,
+                        "tool_call_id": result.tool_call_id,
+                    }
+                )
+            result_dict = result.model_dump(
+                mode="json", exclude_none=True, exclude={"audit_integrity"}
+            )
             evidence.append(result_dict)
             events.append(
                 {

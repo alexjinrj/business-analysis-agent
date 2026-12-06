@@ -11,6 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field
 AccessMode = Literal["read", "simulate"]
 # external = public web content (web_search): never company state.
 StateScope = Literal["actual", "simulated", "control", "external"]
+# Which entry point started the call; recorded on every audit row.
+Channel = Literal["web", "api", "mcp", "eval"]
 
 
 class ToolExecutionContext(BaseModel):
@@ -21,6 +23,7 @@ class ToolExecutionContext(BaseModel):
     snapshot_id: str
     agent_run_id: str
     conversation_id: str
+    channel: Channel = "api"
 
 
 class RuntimeToolResult(BaseModel):
@@ -38,6 +41,9 @@ class RuntimeToolResult(BaseModel):
     data: dict[str, Any] = Field(default_factory=dict)
     error_code: str | None = None
     error_message: str | None = None
+    # Set to "degraded" only when the audit row for this call could not be written.
+    # Bookkeeping for the runtime; the graph strips it before the model sees the result.
+    audit_integrity: Literal["degraded"] | None = None
 
 
 @dataclass(frozen=True)

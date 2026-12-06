@@ -21,9 +21,15 @@ class AgentRunRow(Base):
 
 
 class ToolCallAuditRow(Base):
+    """One row per tool call. ``id`` is server-generated; ``tool_call_id`` comes from the
+    model and may repeat across turns, so it is indexed but not unique."""
+
     __tablename__ = "tool_call_audit"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tool_call_id: Mapped[str] = mapped_column(String(120), index=True)
+    channel: Mapped[str | None] = mapped_column(String(10), nullable=True)  # NULL: legacy row
+    conversation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     agent_case_id: Mapped[str] = mapped_column(String(80))
     tool_name: Mapped[str] = mapped_column(String(80))
     argument_hash: Mapped[str] = mapped_column(String(64))

@@ -37,7 +37,7 @@ def test_executor_runs_readonly_batch_in_parallel_preserving_order() -> None:
     executor = ToolExecutor(
         registry,
         lambda args, snap: None,
-        audit=lambda res, args, run_id, ms: audits.append((res.tool_call_id, res.status)),
+        audit=lambda res, args, ctx, ms: audits.append((res.tool_call_id, res.status)),
         max_workers=4,
     )
     ctx = ToolExecutionContext(snapshot_id="snap-live", agent_run_id="run-1", conversation_id="c1")

@@ -337,3 +337,35 @@ test("refreshAssistantStatus displays connected, fallback, and error states", as
   await vm.runInContext("refreshAssistantStatus(false)", app.sandbox);
   assert.equal(app.get("assistant-badge").textContent, "fallback: gpt-4o");
 });
+
+test("grounding warning is visible and lists the ungrounded numbers", async () => {
+  const reply = (status) => ({
+    reply: "Orders reached 9999 and 120.",
+    status: "completed",
+    conversation_id: "conv-g",
+    agent_run_id: "run-g",
+    evidence: [{ tool_call_id: "e1", tool_name: "inspect_snapshot", status: "ok", state_type: "actual", data: {} }],
+    guardrails: {
+      status,
+      checks: [
+        { name: "numerical_grounding", status: "warning", ungrounded_numbers: ["9999", "120"] },
+      ],
+    },
+  });
+  let next = reply("warning");
+  const app = harness(async () => ({ ok: true, json: async () => next }));
+  app.get("chat-input").value = "How many orders?";
+  await app.send();
+  const log = app.get("chat-log");
+  const notice = log.children[log.children.length - 1];
+  assert.equal(notice.className, "guardrail-notice tone-warn");
+  assert.match(notice.textContent, /Some figures were not found in the tool evidence/);
+  assert.deepEqual(collectByTag(notice, "code").map((c) => c.textContent), ["9999", "120"]);
+
+  next = reply("passed");
+  const before = log.children.length;
+  app.get("chat-input").value = "Again?";
+  await app.send();
+  const added = log.children.slice(before);
+  assert.ok(!added.some((child) => String(child.className).includes("guardrail-notice")));
+});

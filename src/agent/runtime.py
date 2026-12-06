@@ -22,6 +22,7 @@ from agent.guardrails.topic_guard import TopicGuard
 from agent.memory import ConversationMemoryStore
 from agent.skills import build_system_prompt
 from agent.state import AgentTurnState
+from agent.tools.contracts import Channel
 from agent.tools.executor import ToolExecutor
 
 SYSTEM_RULES = build_system_prompt()
@@ -146,6 +147,7 @@ class AgentRuntime:
         conversation_id: str | None = None,
         session_id: str | None = None,
         simulation_run_id: str | None = None,
+        channel: Channel = "api",
     ) -> tuple[AgentTurnState, int]:
         """Build per-turn AgentTurnState injecting live snapshot metadata cleanly."""
 
@@ -153,6 +155,7 @@ class AgentRuntime:
         initial_state: AgentTurnState = {
             "agent_run_id": str(uuid4()),
             "conversation_id": resolved_conv,
+            "channel": channel,
             "snapshot_id": snapshot_id,
             "snapshot_as_of_time": snapshot_as_of_time,
             "snapshot_created_at": snapshot_created_at,
@@ -182,6 +185,7 @@ class AgentRuntime:
         conversation_id: str | None = None,
         session_id: str | None = None,
         simulation_run_id: str | None = None,
+        channel: Channel = "api",
     ) -> dict[str, Any]:
         """Execute one synchronous bounded turn using live request-time snapshot context."""
 
@@ -193,6 +197,7 @@ class AgentRuntime:
             conversation_id=conversation_id,
             session_id=session_id,
             simulation_run_id=simulation_run_id,
+            channel=channel,
         )
         conv_lock = self._acquire_turn_slot(initial_state["conversation_id"])
         try:
@@ -214,6 +219,7 @@ class AgentRuntime:
         conversation_id: str | None = None,
         session_id: str | None = None,
         simulation_run_id: str | None = None,
+        channel: Channel = "api",
     ) -> Iterator[dict[str, Any]]:
         """Stream live events for one turn and abort cleanly if the client disconnects."""
 
@@ -226,6 +232,7 @@ class AgentRuntime:
             conversation_id=conversation_id,
             session_id=session_id,
             simulation_run_id=simulation_run_id,
+            channel=channel,
         )
         conv_lock = self._acquire_turn_slot(initial_state["conversation_id"])
         event_queue: Queue[dict[str, Any] | None] = Queue()

@@ -6,12 +6,13 @@ import json
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from agent.state import EvidenceDigest, TurnRecord
-from agent.tools.contracts import RuntimeToolResult
+from agent.tools.contracts import RuntimeToolResult, ToolExecutionContext
 from db.tables.agent import AgentRunRow, ToolCallAuditRow
 from db.tables.simulation import SimulationRunRow, SimulationSessionRow
 
@@ -102,7 +103,7 @@ class AgentStore:
         self,
         result: RuntimeToolResult,
         arguments: dict[str, Any],
-        run_id: str,
+        ctx: ToolExecutionContext,
         duration: int,
     ) -> None:
         def digest(value: Any) -> str:
@@ -111,12 +112,17 @@ class AgentStore:
         with Session(self.engine) as db, db.begin():
             db.add(
                 ToolCallAuditRow(
-                    id=result.tool_call_id,
-                    agent_case_id=run_id,
+                    id=str(uuid4()),
+                    tool_call_id=result.tool_call_id[:120],
+                    channel=ctx.channel,
+                    conversation_id=ctx.conversation_id,
+                    agent_case_id=ctx.agent_run_id,
                     tool_name=result.tool_name[:80],
                     argument_hash=digest(arguments),
                     result_reference=result.reference_id,
-                    result_hash=digest(result.model_dump(mode="json")),
+                    result_hash=digest(
+                        result.model_dump(mode="json", exclude={"audit_integrity"})
+                    ),
                     status=result.status,
                     error_code=result.error_code,
                     duration_ms=duration,
