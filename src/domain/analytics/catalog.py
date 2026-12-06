@@ -291,10 +291,12 @@ DATASETS: dict[DatasetName, Dataset] = {
                 _c("on_hand", "decimal", "Units on hand"),
                 _c("reorder_point", "decimal", "Reorder threshold"),
                 _c("queued_o2c_demand", "decimal", "Units needed by sales orders not yet shipped"),
-                _c("net_after_queue", "decimal", "on_hand − queued demand"),
+                _c("net_after_queue", "decimal", "available − queued demand"),
                 _c("incoming_p2p_qty", "decimal", "Units on open purchase orders"),
                 _c("linked_pos", "string", "Comma-separated open purchase orders"),
                 _c("status", "string", "shortage (net < 0) / low (≤ reorder point) / healthy"),
+                _c("reserved", "decimal", "Units held by orders past allocation, not yet shipped"),
+                _c("available", "decimal", "on_hand − reserved: free for orders at the gate"),
             ),
         ),
     )

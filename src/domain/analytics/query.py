@@ -114,6 +114,11 @@ def _same(actual: Any, expected: Any) -> bool:
     lhs, rhs = _number(actual), _number(expected)
     if lhs is not None and rhs is not None:
         return lhs == rhs  # Decimal("10.00") == 10
+    when, bound = _moment(actual), _moment(expected)
+    if when is not None and bound is not None:
+        if _DATE_ONLY.fullmatch(str(expected).strip()):
+            return when.date() == bound.date()  # the business date, in the row's time zone
+        return when.astimezone(UTC) == bound.astimezone(UTC)  # one instant, any zone
     return str(actual).lower() == str(expected).lower()
 
 

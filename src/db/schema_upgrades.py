@@ -186,9 +186,26 @@ def add_lookup_indexes(conn: Connection) -> None:
             )
 
 
+# The execution lease on approval requests (0014): which caller executes an approved request.
+_APPROVAL_LEASE_COLUMNS = (
+    ("execution_owner", "VARCHAR(36)"),
+    ("execution_lease_until", "DATETIME"),
+)
+
+
+def add_approval_execution_lease(conn: Connection) -> None:
+    present = _columns(conn, "approval_requests")
+    if not present:
+        return  # created later by create_all, with the columns
+    for name, sql_type in _APPROVAL_LEASE_COLUMNS:
+        if name not in present:
+            conn.execute(sa.text(f"ALTER TABLE approval_requests ADD COLUMN {name} {sql_type}"))
+
+
 def upgrade_legacy_schema(conn: Connection) -> None:
     """Apply every in-place upgrade (idempotent)."""
 
     upgrade_tool_call_audit_keys(conn)
     upgrade_tool_call_audit_chain(conn)
     add_lookup_indexes(conn)
+    add_approval_execution_lease(conn)

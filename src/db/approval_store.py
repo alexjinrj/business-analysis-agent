@@ -1,7 +1,9 @@
 """SQLite storage for approval requests and purchase-order drafts (side records only).
 
 State changes are conditional UPDATEs (``... WHERE status = 'pending'``), so when two
-decisions race exactly one wins and the other sees the stored outcome.
+decisions race exactly one wins and the other sees the stored outcome. Executing an approved
+request takes a lease the same way (``execution_owner``, ``execution_lease_until``), so across
+processes one caller at a time executes it, and only that caller records the result.
 """
 
 from __future__ import annotations
@@ -13,10 +15,12 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import uuid4
 
-from sqlalchemy import Engine, select, update
+from sqlalchemy import Engine, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from agent.tools.approvals import ApprovalRequestDraft
+from db.engine import write_session
 from db.tables.approvals import ApprovalRequestRow, PurchaseOrderDraftRow
 from db.tables.base import from_storage_time, to_storage_time
 
@@ -137,10 +141,20 @@ class ApprovalStore:
         reason: str,
         decided_by_claimed: str,
         now: datetime,
+        owner: str | None = None,
+        lease_until: datetime | None = None,
     ) -> bool:
-        """pending → approved/rejected, only if still pending and not expired. True if won."""
+        """pending → approved/rejected, only if still pending and not expired. True if won.
+
+        An approval also takes the execution lease for ``owner`` in the same update.
+        """
 
         stored_now = to_storage_time(now)
+        lease = (
+            {"execution_owner": owner, "execution_lease_until": to_storage_time(lease_until)}
+            if decision == "approved" and owner is not None and lease_until is not None
+            else {}
+        )
         with Session(self.engine) as db, db.begin():
             outcome = db.execute(
                 update(ApprovalRequestRow)
@@ -154,6 +168,31 @@ class ApprovalStore:
                     decided_at=stored_now,
                     decided_by_claimed=decided_by_claimed[:120],
                     decision_reason=reason,
+                    **lease,
+                )
+            )
+            return bool(getattr(outcome, "rowcount", 0) == 1)
+
+    def claim_execution(
+        self, approval_id: str, *, owner: str, now: datetime, lease_until: datetime
+    ) -> bool:
+        """Take the lease on an approved, unfinished request whose lease is free or lapsed."""
+
+        stored_now = to_storage_time(now)
+        with Session(self.engine) as db, db.begin():
+            outcome = db.execute(
+                update(ApprovalRequestRow)
+                .where(
+                    ApprovalRequestRow.id == approval_id,
+                    ApprovalRequestRow.status == "approved",
+                    or_(
+                        ApprovalRequestRow.execution_lease_until.is_(None),
+                        ApprovalRequestRow.execution_lease_until <= stored_now,
+                    ),
+                )
+                .values(
+                    execution_owner=owner,
+                    execution_lease_until=to_storage_time(lease_until),
                 )
             )
             return bool(getattr(outcome, "rowcount", 0) == 1)
@@ -181,16 +220,21 @@ class ApprovalStore:
         status: Literal["executed", "failed"],
         result: dict[str, Any],
         now: datetime,
+        owner: str | None = None,
     ) -> bool:
-        """approved → executed/failed, recording the execution result."""
+        """approved → executed/failed, recording the execution result.
 
+        With ``owner``, only while that caller holds the lease: a caller whose lease lapsed
+        and was taken over never overwrites the result of the one that took over.
+        """
+
+        conditions = [ApprovalRequestRow.id == approval_id, ApprovalRequestRow.status == "approved"]
+        if owner is not None:
+            conditions.append(ApprovalRequestRow.execution_owner == owner)
         with Session(self.engine) as db, db.begin():
             outcome = db.execute(
                 update(ApprovalRequestRow)
-                .where(
-                    ApprovalRequestRow.id == approval_id,
-                    ApprovalRequestRow.status == "approved",
-                )
+                .where(*conditions)
                 .values(status=status, executed_at=to_storage_time(now), result=result)
             )
             return bool(getattr(outcome, "rowcount", 0) == 1)
@@ -211,8 +255,52 @@ class ApprovalStore:
         priority: int,
         snapshot_id: str,
     ) -> dict[str, Any]:
+        """One draft per approval: a second save (a resumed execution) returns the first.
+
+        The check and the insert run under SQLite's write lock (``write_session``), so two
+        processes saving at once cannot both insert; the unique ``approval_id`` backs it up.
+        """
+
+        try:
+            return self._insert_draft(
+                approval_id=approval_id,
+                supplier_number=supplier_number,
+                sku=sku,
+                quantity=quantity,
+                unit_cost=unit_cost,
+                estimated_amount=estimated_amount,
+                order_date=order_date,
+                due_date=due_date,
+                priority=priority,
+                snapshot_id=snapshot_id,
+            )
+        except IntegrityError:
+            with Session(self.engine) as db:
+                existing = db.scalar(
+                    select(PurchaseOrderDraftRow).where(
+                        PurchaseOrderDraftRow.approval_id == approval_id
+                    )
+                )
+                if existing is None:
+                    raise
+                return _draft_dict(existing)
+
+    def _insert_draft(
+        self,
+        *,
+        approval_id: str,
+        supplier_number: str,
+        sku: str,
+        quantity: int,
+        unit_cost: Decimal,
+        estimated_amount: Decimal,
+        order_date: datetime,
+        due_date: datetime,
+        priority: int,
+        snapshot_id: str,
+    ) -> dict[str, Any]:
         draft_id = str(uuid4())
-        with Session(self.engine) as db, db.begin():
+        with write_session(self.engine) as db:
             existing = db.scalar(
                 select(PurchaseOrderDraftRow).where(
                     PurchaseOrderDraftRow.approval_id == approval_id

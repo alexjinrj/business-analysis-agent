@@ -7,19 +7,21 @@ it, so it holds across restarts and concurrent requests, and is made at most onc
        │ ──reject───► rejected
        └──(deadline passed)──► expired
 
-The decision is stored before the action runs. If the process stops in between, the request
-stays ``approved`` with no result; it is resumed when the decision is sent again and when the
-app starts (``resume_interrupted``). Running an approved action twice is safe: its handler is
-idempotent per approval (one purchase-order draft per approval ID).
+The decision is stored before the action runs, together with an execution lease: the caller
+that approved holds it for ``EXECUTION_LEASE``. If the process stops in between, the request
+stays ``approved`` with no result; once the lease has lapsed, it is resumed when the decision
+is sent again and when the app starts (``resume_interrupted``). The lease lives in the
+database, so callers in different processes never execute the same request at once, and only
+the lease holder records the result. Running an approved action twice is still safe: its
+handler is idempotent per approval (one purchase-order draft per approval ID).
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from datetime import UTC, datetime
-from threading import Lock
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
+from uuid import uuid4
 
 from agent.tools.contracts import ToolExecutionContext
 from agent.tools.executor import AUDIT_UNAVAILABLE, ToolExecutor
@@ -38,26 +40,9 @@ class ApprovalExpired(Exception):
         self.approval = approval
 
 
-# Approval IDs a decision in this process is working on. A request "approved" with no result
-# is only resumed when it is not here: otherwise it is simply still executing.
-_IN_PROGRESS: set[str] = set()
-_IN_PROGRESS_LOCK = Lock()
-
-
-@contextmanager
-def _working_on(approval_id: str) -> Iterator[bool]:
-    """Yield True if this caller now owns the request, False if another caller does."""
-
-    with _IN_PROGRESS_LOCK:
-        owned = approval_id not in _IN_PROGRESS
-        if owned:
-            _IN_PROGRESS.add(approval_id)
-    try:
-        yield owned
-    finally:
-        if owned:
-            with _IN_PROGRESS_LOCK:
-                _IN_PROGRESS.discard(approval_id)
+# How long an execution is presumed alive. Executing an approved action takes well under a
+# second; a request still "approved" after this is taken to be interrupted and may be resumed.
+EXECUTION_LEASE = timedelta(minutes=2)
 
 
 class ApprovalService:
@@ -85,12 +70,7 @@ class ApprovalService:
     ) -> dict[str, Any]:
         """Record one decision. Repeats return the stored outcome without re-executing."""
 
-        with _working_on(approval_id) as owned:
-            return self._decide(approval_id, decision, reason, decided_by, owned)
-
-    def _decide(
-        self, approval_id: str, decision: Decision, reason: str, decided_by: str, owned: bool
-    ) -> dict[str, Any]:
+        owner = str(uuid4())  # this call, as the holder of the execution lease
         request = self._get(approval_id)
         current_snapshot = self.current_snapshot_id()
         snapshot_changed = current_snapshot != request["snapshot_id"]
@@ -108,12 +88,14 @@ class ApprovalService:
                 **extra,
             }
 
-        won = owned and request["status"] == "pending" and self.store.claim_decision(
+        won = request["status"] == "pending" and self.store.claim_decision(
             approval_id,
             decision=new_status,
             reason=reason,
             decided_by_claimed=decided_by,
             now=now,
+            owner=owner,
+            lease_until=now + EXECUTION_LEASE,
         )
         if not won:
             latest = self._get(approval_id)
@@ -122,30 +104,41 @@ class ApprovalService:
                 latest = self._get(approval_id)
             if latest["status"] == "expired":
                 raise ApprovalExpired(latest)
-            if owned and latest["status"] == "approved" and latest.get("result") is None:
+            if latest["status"] == "approved" and self._claim_execution(approval_id, owner):
                 # Approved, but the action never finished (e.g. the process stopped): resume.
-                resumed = self._run_claimed(latest, "approved", current_snapshot, outcome)
+                resumed = self._run_claimed(latest, "approved", current_snapshot, outcome, owner)
                 return {**resumed, "already_decided": True, "resumed": True}
             return outcome(True)
 
-        return self._run_claimed(request, new_status, current_snapshot, outcome)
+        return self._run_claimed(request, new_status, current_snapshot, outcome, owner)
+
+    def _claim_execution(self, approval_id: str, owner: str) -> bool:
+        now = self.clock()
+        return self.store.claim_execution(
+            approval_id, owner=owner, now=now, lease_until=now + EXECUTION_LEASE
+        )
 
     def resume_interrupted(self) -> list[str]:
-        """Finish every request approved but never executed. Returns their IDs."""
+        """Finish every request approved but never executed whose lease has lapsed.
+
+        Returns their IDs. A request another caller (in any process) is executing is skipped.
+        """
+
+        def outcome(already_decided: bool, **extra: Any) -> dict[str, Any]:
+            return {"already_decided": already_decided, **extra}
 
         resumed = []
         for request in self.store.list_requests("approved", limit=1000):
-            if request.get("result") is not None:
+            approval_id = str(request["approval_id"])
+            owner = str(uuid4())
+            if not self._claim_execution(approval_id, owner):
                 continue
             current = self.current_snapshot_id()
-
-            def outcome(already_decided: bool, **extra: Any) -> dict[str, Any]:
-                return {"already_decided": already_decided, **extra}
-
-            with _working_on(str(request["approval_id"])) as owned:
-                if owned:
-                    self._run_claimed(request, "approved", current, outcome)
-                    resumed.append(str(request["approval_id"]))
+            try:
+                self._run_claimed(request, "approved", current, outcome, owner)
+            except Exception:
+                continue  # recorded as failed by _run_claimed; go on with the others
+            resumed.append(approval_id)
         return resumed
 
     def _run_claimed(
@@ -154,10 +147,13 @@ class ApprovalService:
         new_status: Literal["approved", "rejected"],
         current_snapshot: str,
         outcome: Callable[..., dict[str, Any]],
+        owner: str,
     ) -> dict[str, Any]:
         approval_id = str(request["approval_id"])
         try:
-            return self._after_claim(request, approval_id, new_status, current_snapshot, outcome)
+            return self._after_claim(
+                request, approval_id, new_status, current_snapshot, outcome, owner
+            )
         except Exception:
             # The claim is already stored. Never leave the request stuck in "approved" with no
             # result: record the failure, so a retry reports it instead of silently nothing.
@@ -170,6 +166,7 @@ class ApprovalService:
                     "error_message": "The decision could not be completed.",
                 },
                 now=self.clock(),
+                owner=owner,
             )
             raise
 
@@ -180,6 +177,7 @@ class ApprovalService:
         new_status: Literal["approved", "rejected"],
         current_snapshot: str,
         outcome: Callable[..., dict[str, Any]],
+        owner: str,
     ) -> dict[str, Any]:
         decision_ctx = ToolExecutionContext(
             snapshot_id=request["snapshot_id"],
@@ -205,6 +203,7 @@ class ApprovalService:
                     "error_message": "The audit log is unavailable; nothing was executed.",
                 },
                 now=self.clock(),
+                owner=owner,
             )
             return outcome(False)
 
@@ -221,5 +220,6 @@ class ApprovalService:
             status="executed" if result.status == "ok" else "failed",
             result=execution,
             now=self.clock(),
+            owner=owner,
         )
         return outcome(False, execution=execution)

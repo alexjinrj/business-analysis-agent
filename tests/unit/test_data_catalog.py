@@ -171,3 +171,21 @@ def test_mixed_time_zones_sort_by_instant() -> None:
         "2026-09-13T00:30:00+08:00",  # 16:30 UTC on the 12th
         "2026-09-12T20:00:00Z",
     ]
+
+
+@pytest.mark.parametrize(
+    ("op", "value", "expected"),
+    [
+        ("eq", "2026-09-12T16:30:00Z", True),  # the same instant written in UTC
+        ("ne", "2026-09-12T16:30:00Z", False),
+        ("in", ["2026-09-01T00:00:00Z", "2026-09-12T16:30:00+00:00"], True),
+        ("eq", "2026-09-13", True),  # a bare date: the row's own business date
+        ("eq", "2026-09-12", False),
+        ("eq", "2026-09-12T17:30:00Z", False),
+    ],
+)
+def test_equality_on_dates_compares_instants(op: str, value: object, expected: bool) -> None:
+    from domain.analytics.query import RecordFilter, _matches
+
+    row = {"d": "2026-09-13T00:30:00+08:00"}
+    assert _matches(row, RecordFilter(field="d", op=op, value=value)) is expected

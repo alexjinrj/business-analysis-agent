@@ -178,6 +178,8 @@ class SimulationMetrics(CanonicalModel):
     accounts_payable: Decimal = Decimal("0")
     ending_cash: Decimal = Decimal("0")
     minimum_cash: Decimal = Decimal("0")
+    # Average hours from start to the completion step, finished orders only (waiting + work).
+    average_cycle_hours: Decimal = Decimal("0")
 
 
 class SimulationCheckpoint(CanonicalModel):

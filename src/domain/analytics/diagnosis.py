@@ -72,9 +72,11 @@ def _stock_cause(
     for sku, orders in sorted(by_sku.items(), key=lambda kv: -len(kv[1])):
         position = stock.get(sku, {})
         on_hand = _d(position.get("on_hand"))
+        reserved = _d(position.get("reserved"))
+        available = on_hand - reserved  # what orders at the gate can still get
         demand = _d(position.get("queued_o2c_demand"))
         incoming = _d(position.get("incoming_p2p_qty"))
-        shortfall = max(demand - on_hand, Decimal("0"))
+        shortfall = max(demand - available, Decimal("0"))
         linked = [pos[n] for n in position.get("linked_pos") or [] if n in pos]
         open_linked = [p for p in linked if not p["completed"]]
         late_pos = [
@@ -89,6 +91,8 @@ def _stock_cause(
                 "blocked_orders": len(orders),
                 "on_hand": on_hand,
                 "queued_demand": demand,
+                "reserved": reserved,
+                "available": available,
                 "shortfall": shortfall,
                 "incoming_from_open_pos": incoming,
                 "covered_by_incoming": incoming >= shortfall and shortfall > 0,

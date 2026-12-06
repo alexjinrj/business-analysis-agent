@@ -250,13 +250,19 @@ def test_decision_requires_token_when_configured(token_client: TestClient) -> No
     assert ok.status_code == 200
 
 
-def _crash_after_claim(client: TestClient, approval_id: str) -> None:
-    """What a process that stopped between storing the decision and executing leaves."""
+def _crash_after_claim(
+    client: TestClient, approval_id: str, *, lease_left: timedelta = timedelta(seconds=-1)
+) -> None:
+    """What a process that stopped between storing the decision and executing leaves.
+
+    By default its execution lease has already lapsed, as it has some time after a crash.
+    """
 
     store = client.app.state.approvals  # type: ignore[attr-defined]
+    now = datetime.now(UTC)
     assert store.claim_decision(
         approval_id, decision="approved", reason="ok", decided_by_claimed="Ops lead",
-        now=datetime.now(UTC),
+        now=now, owner="crashed-process", lease_until=now + lease_left,
     )
     stored = store.get(approval_id)
     assert stored["status"] == "approved" and stored["result"] is None
@@ -293,3 +299,86 @@ def test_running_an_approved_action_twice_keeps_one_draft(client: TestClient) ->
     first, second = store.save_purchase_order_draft(**args), store.save_purchase_order_draft(**args)
     assert first["draft_id"] == second["draft_id"]
     assert len(store.drafts("a-1")) == 1
+
+
+def test_approval_still_being_executed_elsewhere_is_not_resumed(client: TestClient) -> None:
+    approval_id = _propose(client)["approvals"][0]["approval_id"]
+    _crash_after_claim(client, approval_id, lease_left=timedelta(minutes=1))
+    payload = {"decision": "approve", "reason": "ok", "decided_by": "Ops lead"}
+    body = client.post(f"/api/v1/approvals/{approval_id}/decision", json=payload).json()
+    # another caller holds the lease: it may still be running, so this one does nothing
+    assert body["already_decided"] is True and body.get("resumed") is None
+    assert body["approval"]["status"] == "approved"
+    assert client.app.state.approvals.drafts(approval_id) == []  # type: ignore[attr-defined]
+
+
+def test_a_caller_without_the_lease_cannot_record_the_result(client: TestClient) -> None:
+    approval_id = _propose(client)["approvals"][0]["approval_id"]
+    _crash_after_claim(client, approval_id)
+    store = client.app.state.approvals  # type: ignore[attr-defined]
+    now = datetime.now(UTC)
+    assert store.claim_execution(
+        approval_id, owner="taker", now=now, lease_until=now + timedelta(minutes=1)
+    )
+    failed = {"status": "error", "error_code": "TOOL_FAILED"}
+    assert not store.finish(approval_id, status="failed", result=failed, now=now,
+                            owner="crashed-process")
+    assert store.finish(approval_id, status="executed", result={"status": "ok"}, now=now,
+                        owner="taker")
+    assert store.get(approval_id)["status"] == "executed"
+
+
+def test_two_processes_resuming_one_approval_execute_it_once(settings: Settings) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    with (
+        TestClient(create_app(settings), client=LOCAL_CLIENT) as first,
+        TestClient(create_app(settings), client=LOCAL_CLIENT) as second,  # another process
+    ):
+        approval_id = _propose(first)["approvals"][0]["approval_id"]
+        _crash_after_claim(first, approval_id)
+        payload = {"decision": "approve", "reason": "ok", "decided_by": "Ops lead"}
+        barrier = Barrier(2)
+
+        def decide(client: TestClient) -> dict[str, Any]:
+            barrier.wait()
+            response = client.post(f"/api/v1/approvals/{approval_id}/decision", json=payload)
+            assert response.status_code == 200, response.text
+            return dict(response.json())
+
+        with ThreadPoolExecutor(2) as pool:
+            bodies = list(pool.map(decide, [first, second]))
+        assert sum(1 for body in bodies if body.get("resumed")) == 1
+        stored = first.get(f"/api/v1/approvals/{approval_id}").json()
+        assert stored["status"] == "executed"
+        assert len(stored["drafts"]) == 1
+
+
+def test_draft_saves_from_two_processes_at_once_keep_one_draft(settings: Settings) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from db.approval_store import ApprovalStore
+    from db.engine import create_schema, make_engine, sqlite_url
+
+    engines = [make_engine(sqlite_url(settings.db_path)) for _ in range(2)]
+    try:
+        create_schema(engines[0])
+        now = datetime.now(UTC)
+        args = {"approval_id": "a-race", "supplier_number": SUPPLIER, "sku": SKU,
+                "quantity": 1, "unit_cost": Decimal("1"), "estimated_amount": Decimal("1"),
+                "order_date": now, "due_date": now, "priority": 0, "snapshot_id": "s"}
+        barrier = Barrier(2)
+
+        def save(engine: sa.Engine) -> str:
+            barrier.wait()
+            return str(ApprovalStore(engine).save_purchase_order_draft(**args)["draft_id"])
+
+        with ThreadPoolExecutor(2) as pool:
+            first, second = pool.map(save, engines)
+        assert first == second
+        assert len(ApprovalStore(engines[0]).drafts("a-race")) == 1
+    finally:
+        for engine in engines:
+            engine.dispose()

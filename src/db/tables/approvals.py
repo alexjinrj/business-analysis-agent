@@ -40,6 +40,11 @@ class ApprovalRequestRow(Base):
     decision_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     result: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    # Who is executing an approved request, and until when that claim holds (any process).
+    execution_owner: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    execution_lease_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class PurchaseOrderDraftRow(Base):

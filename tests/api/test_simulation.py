@@ -179,3 +179,37 @@ def test_session_runs_on_its_own_snapshot_after_a_new_one_is_published(
     )
     assert compare.status_code == 422
     assert "same snapshot" in compare.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "alternative",
+    [{"horizon_days": 30, "random_seed": 42}, {"horizon_days": 1, "random_seed": 7}],
+)
+def test_compare_requires_the_same_horizon_and_seed(
+    client: TestClient, alternative: dict[str, int]
+) -> None:
+    baseline_id, alt_id = _session(client, "Baseline"), _session(client, "Same, no changes")
+    response = client.post(
+        "/api/compare",
+        json={
+            "baseline": {"session_id": baseline_id, "horizon_days": 1, "random_seed": 42},
+            "alternative": {"session_id": alt_id, **alternative},
+        },
+    )
+    # with no scenario change, any difference would come from the run settings alone
+    assert response.status_code == 422
+    assert "same horizon_days and random_seed" in response.json()["detail"]
+
+
+def test_comparing_stored_runs_with_different_settings_is_refused(client: TestClient) -> None:
+    from domain.simulation.models import SimulationRunResult
+
+    context = client.app.state.context
+    session_id = _session(client)
+    run = context.simulations.run_session(
+        session_id, context.load_snapshot(context.base_snapshot_id),
+        horizon_days=1, random_seed=42,
+    )
+    longer = SimulationRunResult.model_validate({**run.model_dump(), "horizon_days": 30})
+    with pytest.raises(ValueError, match="same horizon_days and random_seed"):
+        context.simulations.compare_runs(run, longer)
